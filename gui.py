@@ -24,7 +24,7 @@ import ui_kit
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.8.9"
+VERSION = "1.8.10"
 
 SIDE_W = 192
 
@@ -141,6 +141,7 @@ class AppWindow:
         self._foot_hold = None     # 状态栏临时提示 (文字, 颜色, 截止时间)
         self._live = {}            # 实时数值的「上次显示值」，没变就不重绘
         self._devices_dirty = False  # 设备列表变了但正在拖控件，松手后再整页重画
+        self._refresh_pending = False  # 外部改了配置但正在拖控件，松手后补一次重画
         self.meter = None
         self.m_band = None
         self.m_preset_seg = None   # 预设分段控件（改数值时要即时把高亮挪到「自定义」）
@@ -548,6 +549,11 @@ class AppWindow:
         self._btn_save = None
         self._tip_ids = []          # delete("all") 已经连带删掉气泡
         self._tip_text = None
+        # 页面级动态文本的 item id：画布已经清空，旧 id 必须作废，
+        # 否则切页后会把文字写到一个不相干的图元上
+        self.m_default = None
+        self.m_actual = None
+        self.m_lat = None
         self._live = {}             # 画布重建了，缓存的「上次显示值」全部作废
 
         W = max(self.body.winfo_width(), 640)
@@ -960,6 +966,9 @@ class AppWindow:
                             "当前端到端延迟约 %.0f ms（采集/队列 2 块 + 设备缓冲）"
                             % _latency_ms(blk),
                             8, pal["dim"])
+        # 右下角显示「引擎实际在用的输出」：配置里写的和真正打开的设备可能不同
+        # （设备被拔掉、蓝牙没连上时会回退），不写出来用户只能靠听。
+        self.m_actual = p.text(x + w - 22, cy + 192, "", 8, pal["dim"], anchor="e")
 
         ty = cy + 222
         p.card(x, ty, w, 158)
@@ -1150,6 +1159,7 @@ class AppWindow:
         self._refresh_save()
         if self.page == "device":
             self._update_default_label()
+            self._update_actual_label()
 
     def _set_live_text(self, key, item, text):
         """实时数值只在真的变化时写回。
@@ -1196,6 +1206,27 @@ class AppWindow:
             items = cv.find_withtag("foot")
             if items:
                 cv.itemconfigure(items[0], text=text, fill=color)
+        except Exception:
+            pass
+
+    def _update_actual_label(self):
+        """设备页右下角：「实际输出：X（RAW / 共享模式）」。"""
+        if not getattr(self, "m_actual", None) or self._painter is None:
+            return
+        st = self.engine.status or {}
+        out = (st.get("output") or "").strip()
+        line = "实际输出：%s" % (out if out and out != "-" else "—")
+        mode = st.get("out_mode")
+        if mode == "raw":
+            line += "（RAW）"
+        elif mode == "shared-fallback":
+            line += "（共享模式）"
+        if self._live.get("actual") == line:
+            return
+        self._live["actual"] = line
+        try:
+            self._painter.cv.itemconfigure(self.m_actual, text=line,
+                                           fill=self.pal["dim"])
         except Exception:
             pass
 
@@ -1258,9 +1289,11 @@ class AppWindow:
                     return
                 elif cmd == "refresh":
                     # 外部（托盘 / 设备守护）改了配置：整页重画一次把开关、数值同步过来。
-                    # 正在拖控件时先跳过，等松手后的下一轮再说，免得把控件拆掉。
+                    # 正在拖控件时先记下来，等松手后的下一轮再画，免得把控件拆掉。
                     if self._active is None:
                         self.render()
+                    else:
+                        self._refresh_pending = True
         except Exception:
             pass
         # 主题检查降频：读注册表每 220ms 一次没必要，2 秒足够跟手
@@ -1284,12 +1317,23 @@ class AppWindow:
             self._set_foot(warn, self.pal["err"], hold=8.0)
         elif not warn:
             self._warn_seen = None
+        # 配置文件读坏了：默认值会顶上来，用户必须知道（否则"我的设置怎么没了"）
+        if (self.config.load_error and self._painter is not None
+                and not getattr(self, "_cfg_err_shown", False)):
+            self._cfg_err_shown = True
+            self._set_foot("配置文件有错误，已改用默认值：%s（原文件已备份）"
+                           % self.config.load_error, self.pal["err"], hold=8.0)
         # 设备列表变了：正在拖控件就先挂着，松手（_active 变 None）后再重绘，
         # 否则滑块会被从手底下拆掉、弹回旧值
         if self._devices_dirty and self._active is None:
             self._devices_dirty = False
             if self.page == "device":
                 self.render()
+        # 拖控件期间被跳过的那次「外部改了配置」重画：松手后补上，
+        # 否则托盘改了开关、用户却没拖动，界面会一直停在旧样子直到切页。
+        if getattr(self, "_refresh_pending", False) and self._active is None:
+            self._refresh_pending = False
+            self.render()
         self._update_live()
 
     def _follow_devices(self):
@@ -1472,7 +1516,7 @@ class AppWindow:
 
     def _on_winvol(self, v):
         self._set("use_windows_volume", bool(v))
-        self.root.after(10, lambda: self.engine.request_reload())
+        self._reload_engine()
 
     def _on_winvol_ref(self, v):
         self._set("winvol_ref", float(v) / 100.0)
@@ -1511,7 +1555,7 @@ class AppWindow:
 
     def _apply_block(self):
         self._block_job = None
-        self.engine.request_reload()
+        self._reload_engine()
         self._set_foot("已应用缓冲设置，正在重连…", self.pal["warn"], hold=4.0)
 
     # ---- 名单 ----
@@ -1838,16 +1882,8 @@ class AppWindow:
             "input_device": new_in,
             "output_device": new_out,
         })
-        # 设备是「改完马上要生效」的配置，别等 0.4 秒的自动保存窗口 ——
-        # 那段时间里核心进程若正好也在写配置，合并时可能把这次改动挤掉。
-        ok = self.config.save_now()
+        ok = self._reload_engine()
         self._cfg_in_seen, self._cfg_out_seen = new_in, new_out
-        # 显式叫核心重连。只靠 config.json 的 mtime 不够稳：核心自己写配置的
-        # 那几百毫秒里 load() 会跳过脏键，那次改动就永远读不到了。
-        try:
-            ipc.set_event(ipc.EV_RELOAD)
-        except Exception:
-            pass
         self._mark_change()
         if not ok:
             self._set_foot("设备设置没能保存：%s"
@@ -1855,6 +1891,24 @@ class AppWindow:
                            self.pal["err"], hold=6.0)
             return
         self._set_foot("已应用设备设置，正在重连…", self.pal["warn"], hold=4.0)
+
+    def _reload_engine(self):
+        """请核心立刻重建音频链路（换设备 / 改缓冲 / 是否用系统音量）。
+
+        UI 进程手里的 engine 是只读代理，`request_reload()` 是空实现 ——
+        以前这几处调用其实什么都没做，全靠核心 0.3 秒一次轮询 config.json
+        的 mtime 兜底（中间还隔着 0.4 秒的自动保存）。现在直接发事件 + 立即落盘。
+        """
+        ok = True
+        try:
+            ok = self.config.save_now()
+        except Exception:
+            ok = False
+        try:
+            ipc.set_event(ipc.EV_RELOAD)
+        except Exception:
+            pass
+        return ok
 
     # ---------------------------------------------------------------- 窗口
     def show(self):

@@ -456,3 +456,28 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   `_poll` 异常写日志（限频 30s）；`_list_metrics` 缓存键加 DPI。
 - 回归：新增 `verify_device_switch.py`（32 项：并发保存、无名单还原、部分失败保留、找不到设备提示、
   界面不被轮询改回、外观切换、读注册表失败、配色对比度）；`verify_*` 全绿，按钮 39 项 / 布局两档 0 越界。
+
+### v1.8.10 补记：常见场景复查
+
+按「新装 → 日常 → 换设备 → 设备不见了 → 退出」过了一遍，补掉 6 处：
+
+- **空配置监听错端点（会完全没声音）**：`_pick_input` 无配置时按名字找 "cable input"，而机器上
+  常常同时存在 `CABLE Input` 与 `CABLE In 16ch` 两个端点。系统默认输出是后者时，引擎会去监听
+  前者那个空端点 —— 程序在跑、开关都生效、就是没声音。现在无配置时优先取
+  `device_guard.current_default()` 的端点（是虚拟声卡时）。
+- **`find_loopback` 从精确 `==` 改成归一化（strip/lower）+ 子串兜底**：驱动更新/本地化后名字多一个
+  空格就报「不支持回环采集」。
+- **自动选中的设备写回配置**：`_session()` 里若 `input_device` / `output_device` 为空，把本次真正
+  选中的写回。否则界面下拉框空白、每次重连都可能换设备。
+- **设备回来自动切回**：`control_loop` 在设备列表发生变化、且配置里的输出设备重新出现在列表里
+  （蓝牙重连/耳机插回）、当前实际输出不是它时，主动 `request_reload()`（8 秒防抖）。
+- **`Muter._remember` 新增条目立刻落盘**：值变化仍 5 秒节流，但「第一次压某程序」必须立刻写，
+  否则刚压下就被强杀，重启后没依据还原。
+- **配置损坏先备份**：`Config.load` 失败时复制成 `config.json.corrupt-<时间>.bak`，界面脚注提示，
+  避免下一次保存用默认值把原件覆盖。
+- 另外：UI 里 `engine.request_reload()` 是只读代理的空实现，`_on_winvol` / `_apply_block` 原来
+  等于什么都没做，全靠 mtime 兜底；现在统一走 `_reload_engine()`（save_now + EV_RELOAD）。
+  `render()` 里把 `m_default` / `m_actual` / `m_lat` 的 item id 清空，避免切页后写到别的图元上。
+- 设备页右下角新增「实际输出：X（RAW / 共享模式）」，配置与实际不一致时不用靠听。
+- 回归：`verify_device_switch.py` 扩到 40 项（含空配置端点、回环名字容错、配置损坏备份、
+  静音记录立即落盘）。

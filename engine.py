@@ -184,10 +184,23 @@ def is_virtual(name):
 
 
 def find_loopback(device):
+    """找到这个渲染端点对应的回环麦克风。
+
+    soundcard 给的循环录音名字理论上和扬声器完全一致，但驱动更新/本地化后
+    可能多一个空格或大小写差异 —— 早先这里是 `==`，对不上就报「不支持回环
+    采集」，表现是程序在跑、开关都生效、就是一点声音都没有。
+    """
+    want = (device.name or "").strip().lower()
+    cands = []
     for m in sc.all_microphones(include_loopback=True):
-        if getattr(m, "isloopback", False) and m.name == device.name:
+        if not getattr(m, "isloopback", False):
+            continue
+        nm = (m.name or "").strip().lower()
+        if nm == want:
             return m
-    return None
+        if want and (want in nm or nm in want):
+            cands.append(m)
+    return cands[0] if cands else None
 
 
 def endpoint_has_active_session(pycaw_dev):
@@ -415,18 +428,34 @@ class Engine:
         return self.list_devices()[0]
 
     def _pick_input(self, cfg):
-        want = (cfg.get("input_device") or "").strip().lower()
+        want = (cfg.get("input_device") or "").strip()
         speakers = sc.all_speakers()
+        if not want:
+            # 没配过（新装 / 清过配置）：优先用「系统当前默认输出」这个端点。
+            # 名字里带 cable 的端点往往不止一个（CABLE Input / CABLE In 16ch /
+            # VoiceMeeter 各一路），按名字猜很容易监听到另一个空端点上 ——
+            # 现象就是「程序在跑、开关都生效、却完全没声音」。
+            try:
+                from device_guard import current_default
+                _, dname = current_default()
+            except Exception:
+                dname = ""
+            if dname and is_virtual(dname):
+                low = dname.strip().lower()
+                for s in speakers:
+                    if (s.name or "").strip().lower() == low:
+                        return s
         if want:
+            low = want.lower()
             for s in speakers:
-                if s.name.lower() == want:
+                if (s.name or "").strip().lower() == low:
                     return s
             for s in speakers:
-                if want in s.name.lower():
+                if low in (s.name or "").lower():
                     return s
         for pref in ("cable input", "cable in"):
             for s in speakers:
-                if pref in s.name.lower():
+                if pref in (s.name or "").lower():
                     return s
         for s in speakers:
             if is_virtual(s.name):
@@ -583,6 +612,16 @@ class Engine:
         cfg = self.config.snapshot()
         in_dev = self._pick_input(cfg)
         out_dev = self._pick_output(cfg)
+        # 没配过设备时把这次真正选中的写回配置：否则界面上两个下拉框是空的，
+        # 用户看不出到底在用哪个设备；而且每次重连都可能因为「哪些设备健康」
+        # 的顺序变化而换到另一个 —— 听感上就是「声音自己换了个口」。
+        try:
+            if not (cfg.get("input_device") or "").strip():
+                self.config.set("input_device", in_dev.name)
+            if not (cfg.get("output_device") or "").strip():
+                self.config.set("output_device", out_dev.name)
+        except Exception:
+            pass
         mic = find_loopback(in_dev)
         if mic is None:
             raise RuntimeError("监听输入「%s」不支持回环采集。" % in_dev.name)

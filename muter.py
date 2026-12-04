@@ -149,7 +149,12 @@ class Muter:
             name, orig = rec[2], _user_vol(rec[0])
             if name:
                 cur[name] = orig
-        if cur == self._saved_written or now - self._last_save < 5.0:
+        if cur == self._saved_written:
+            return
+        # 值变了可以慢慢写（5 秒一次），但「第一次压某个程序」必须立刻落盘：
+        # 刚压下就被任务管理器结束、或者程序崩溃时，这条记录是重启后唯一能
+        # 把声音还回去的依据，晚 5 秒就等于没有。
+        if not (set(cur) - set(self._saved_written)) and now - self._last_save < 5.0:
             return
         p = self._state_path()
         if not p:

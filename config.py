@@ -240,8 +240,26 @@ class Config:
             pass
         except Exception as exc:
             self.load_error = str(exc)
+            # 文件被写坏（手工编辑少了逗号、磁盘/同步软件截断）时默认值会顶上来，
+            # 下一次保存就会用默认值把原文件整份覆盖 —— 先原样留一份，用户还有救。
+            self._quarantine()
             self.save_error = "配置文件读取失败（已用默认值）：%s" % exc
         return changed
+
+    def _quarantine(self):
+        """把读不动的配置文件原样复制一份（每个实例只做一次）。"""
+        if getattr(self, "_quarantined", False):
+            return None
+        self._quarantined = True
+        try:
+            if not os.path.exists(self.path):
+                return None
+            import shutil
+            dst = "%s.corrupt-%s.bak" % (self.path, time.strftime("%Y%m%d-%H%M%S"))
+            shutil.copy2(self.path, dst)
+            return dst
+        except Exception:
+            return None
 
     def save(self):
         with self._lock:

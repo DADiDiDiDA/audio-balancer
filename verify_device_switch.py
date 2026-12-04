@@ -292,7 +292,73 @@ if real_winreg is not None:
     sys.modules["winreg"] = real_winreg
 
 
-print("== 8) 配色对比度（正文 ≥ 4.5，大字号 ≥ 3.0） ==")
+print("== 9) 没配过输入设备时，优先监听「系统默认输出」那个端点 ==")
+
+
+class FakeMIC:
+    def __init__(self, name, loop=True):
+        self.name = name
+        self.isloopback = loop
+
+
+class FakeSC2:
+    def __init__(self, speakers, mics):
+        self._sp = speakers
+        self._mi = mics
+
+    def all_speakers(self):
+        return [Spk(n) for n in self._sp]
+
+    def all_microphones(self, include_loopback=True):
+        return [FakeMIC(n) for n in self._mi]
+
+
+import device_guard as DG  # noqa: E402
+
+two_ends = ["CABLE Input (VB-Audio Virtual Cable)",
+            "CABLE In 16ch (VB-Audio Virtual Cable)"]
+cfg6 = new_cfg("dev2.json", {})
+eng2 = E.Engine(cfg6)
+E.sc = FakeSC2(two_ends, two_ends)
+eng2._healthy_names = lambda: set()
+DG.current_default = lambda: ("{id}", "CABLE In 16ch (VB-Audio Virtual Cable)")
+got = eng2._pick_input(cfg6)
+check("空配置跟随系统默认端点（16ch），不会监听到另一个空端点",
+      got.name == "CABLE In 16ch (VB-Audio Virtual Cable)", got.name)
+cfg6.set("input_device", "cable input (vb-audio virtual cable)")
+got = eng2._pick_input(cfg6)
+check("配置值大小写不同也能精确匹配",
+      got.name == "CABLE Input (VB-Audio Virtual Cable)", got.name)
+
+print("== 10) 回环查找容忍空格/大小写（驱动改名不再变哑巴） ==")
+dev = Spk("CABLE In 16ch (VB-Audio Virtual Cable)")
+E.sc = FakeSC2([], ["cable in 16ch (vb-audio virtual cable) "])
+check("名字只差空格/大小写也能找到回环", E.find_loopback(dev) is not None)
+E.sc = FakeSC2([], ["CABLE Input (VB-Audio Virtual Cable)"])
+check("确实没有对应回环时返回 None", E.find_loopback(dev) is None)
+
+print("== 11) 配置被写坏：留一份原件 + 用默认值 ==")
+bad_path = os.path.join(TMP, "broken.json")
+with open(bad_path, "w", encoding="utf-8") as f:
+    f.write('{"target_lufs": -18.0, "enabled": tru')
+bad = Config(path=bad_path)
+check("读坏了会记下错误", bool(bad.load_error), bad.load_error)
+check("坏文件被原样备份", any(n.startswith("broken.json.corrupt-")
+                              for n in os.listdir(TMP)), os.listdir(TMP))
+check("其余配置用默认值顶上", bad.get("target_lufs") == -18.0, bad.get("target_lufs"))
+
+print("== 12) 首次压低某个程序时立刻写 mute_state.json ==")
+cfg7 = new_cfg("mute7.json", {"mute_games": []})
+mt7 = M.Muter(cfg7)
+mt7._last_save = time.time()          # 刚写过盘（5 秒节流窗口内）
+mt7._orig = {"fresh.exe": (0.7, 9999, "fresh.exe")}
+mt7._remember(time.time())
+state7 = json.load(open(os.path.join(TMP, "mute_state.json"), encoding="utf-8"))
+check("新增记录不节流，立刻落盘",
+      state7.get("volumes", {}).get("fresh.exe") == 0.7, state7)
+
+
+print("== 13) 配色对比度（正文 ≥ 4.5，大字号 ≥ 3.0） ==")
 
 
 def _lum(h):

@@ -169,6 +169,7 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
     was_muted = False
     last_out = None
     last_warn = None
+    last_switch_try = 0.0
     devices = {"inputs": [], "outputs": []}
     try:
         mtime = os.path.getmtime(config.path)
@@ -273,6 +274,11 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                                                     before[i], after[i]))
                     log("配置变更（%s），重建音频链路" % "、".join(bits))
                     engine.request_reload()
+                elif wake and config.is_dirty():
+                    # 自己刚写了配置还没落盘（例如引擎把自动选中的设备写回去），
+                    # 这时的内存值是「旧的」——此刻重连会用错设备。等它落盘后
+                    # mtime 那一轮再判断。
+                    log("界面请求重连，但本地配置还没落盘，稍后按文件内容再判断")
                 elif wake:
                     log("界面请求重连音频链路（设备项没有变化）")
                     engine.request_reload()
@@ -286,6 +292,20 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 ins, outs = engine.list_devices()      # 一次枚举，别枚举两遍
                 if ins != devices["inputs"] or outs != devices["outputs"]:
                     devices = {"inputs": ins, "outputs": outs}
+                    # 之前配的输出设备回来了（蓝牙重连 / 耳机插回 / 扩展坞接上）：
+                    # 切回去。不切的话引擎会一直挂在回退设备上，用户以为
+                    # 「原来的耳机再也回不去了」。只在设备列表发生变化时判断，
+                    # 平时不会和用户的主动切换抢。
+                    want_out = (config.get("output_device") or "").strip()
+                    actual = (engine.status.get("output") or "").strip()
+                    if (want_out and actual and actual != "-"
+                            and want_out.lower() != actual.lower()
+                            and want_out.lower() in [str(o).strip().lower()
+                                                     for o in outs]
+                            and now - last_switch_try > 8.0):
+                        last_switch_try = now
+                        log("所选输出设备「%s」重新可用，切回它" % want_out)
+                        engine.request_reload()
 
             # 4) 状态文件：UI 进程只读它
             if now - last_status >= 0.2:
