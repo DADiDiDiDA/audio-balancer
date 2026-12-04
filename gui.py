@@ -11,9 +11,10 @@ import math
 import os
 import time
 import tkinter as tk
+import traceback
 from tkinter import ttk
 
-from PIL import Image, ImageFilter, ImageGrab, ImageTk
+from PIL import Image, ImageEnhance, ImageFilter, ImageGrab, ImageTk
 
 import autostart
 import ipc
@@ -23,7 +24,7 @@ import ui_kit
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.8.8"
+VERSION = "1.8.9"
 
 SIDE_W = 192
 
@@ -122,7 +123,7 @@ class AppWindow:
         self.cmds = cmd_queue
         self.guard = guard
 
-        self.dark = theme.system_dark()
+        self.dark = self._resolve_dark()
         self.pal = theme.palette(self.dark)
         self.page = "loudness"
         self._hits = []
@@ -149,6 +150,16 @@ class AppWindow:
         self._glass_raw = None
         self._img_body = None
         self._img_side = None
+        self._bg_id = None
+        # 毛玻璃底：记「上次抓屏时窗口在哪」，移动/缩放停下来之后重新抓一次。
+        # 不重抓的话，拖到别的窗口上面时背景还是原位的那张图（一块无关内容的残影）。
+        self._glass_pos = None
+        self._glass_job = None
+        self._glass_busy = False
+        # 用户在下拉框里选好、还没成功写盘的值：不能让 220ms 的配置轮询改回去
+        self._cfg_out_seen = config.get("output_device", "") or ""
+        self._cfg_in_seen = config.get("input_device", "") or ""
+        self._poll_err_at = 0.0
 
         root.title(APP_TITLE)
         root.geometry(config.get("window_size", "940x760"))
@@ -212,16 +223,43 @@ class AppWindow:
         except Exception:
             pass
 
+    def _resolve_dark(self):
+        """当前该用深色还是浅色：手动指定优先，否则跟随系统。
+
+        「支持暗色模式」不能只跟系统走：很多人系统是浅色、但这个常驻小工具
+        想让它一直深色（或反过来）。ui_theme = auto / light / dark。
+        """
+        try:
+            mode = str(self.config.get("ui_theme", "auto") or "auto").lower()
+        except Exception:
+            mode = "auto"
+        if mode == "dark":
+            return True
+        if mode == "light":
+            return False
+        return theme.system_dark()
+
     def apply_theme(self):
-        """系统深色开关变了：换调色板 + 重建整页。"""
-        self.dark = theme.system_dark()
+        """外观变了（系统开关 / 手动选择）：换调色板 + 重建整页。"""
+        self.dark = self._resolve_dark()
         self.pal = theme.palette(self.dark)
         self.root.configure(bg=self.pal["bg"])
         self.side.configure(bg=self.pal["sidebar"])
         self.body.configure(bg=self.pal["bg"])
         self._style_ttk()
         self._apply_frame()
+        # 不重抓背景：抓到的桌面没变，变的只是着色层（render 里按调色板重铺）；
+        # 此时窗口是可见的，硬抓只会抓到自己的画布。
         self.render()
+
+    def _on_ui_theme(self, i):
+        mode = ("auto", "light", "dark")[max(0, min(2, int(i or 0)))]
+        self.config.set("ui_theme", mode)
+        self._mark_change()
+        if self._resolve_dark() != self.dark:
+            self.apply_theme()
+        else:
+            self.render()
 
     # ---------------------------------------------------------------- 事件
     def _bind(self):
@@ -235,6 +273,8 @@ class AppWindow:
         s = self.side
         s.bind("<Button-1>", self._side_press)
         s.bind("<Motion>", self._side_motion)
+        # 顶层窗口自己的位置/尺寸变化：用来重抓毛玻璃底（绑定加在最后，别覆盖别家）
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
 
     @staticmethod
     def _hit_at(hits, x, y):
@@ -381,6 +421,9 @@ class AppWindow:
         Tk 的窗口拿不到 DWM 的背景模糊（实测条纹背景一条不糊），所以只能用
         抓屏 + 模糊 + 加色调，再把结果铺成窗口底色；好处是文字仍然 100% 不透明，
         不会像直接调 -alpha 那样整屏发灰。
+
+        all_screens=True 是必须的：Pillow 默认只抓主屏，窗口在副屏（或横跨两屏、
+        坐标为负）时会抓到黑块，毛玻璃就变成一块纯色。
         """
         try:
             self.root.update_idletasks()
@@ -388,11 +431,67 @@ class AppWindow:
             if w < 100 or h < 100:
                 return
             x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
-            img = ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB")
+            img = ImageGrab.grab(bbox=(x, y, x + w, y + h),
+                                 all_screens=True).convert("RGB")
+            self._glass_pos = (x, y, w, h)
             small = img.resize((max(1, w // 12), max(1, h // 12)), Image.BILINEAR)
+            # 降一点饱和度：既更像系统亚克力的磨砂质感，也顺带淡化「背景里
+            # 其实是另一个窗口的界面」这件事（抓屏必然会把别人糊进来）。
+            small = ImageEnhance.Color(small).enhance(0.75)
             self._glass_raw = small.filter(ImageFilter.GaussianBlur(2.4))
         except Exception:
             self._glass_raw = None
+
+    def _on_root_configure(self, ev):
+        """窗口被移动/缩放：停手 380ms 后重抓一次背景（拖动时不要抓）。"""
+        if ev.widget is not self.root:
+            return                      # 子控件的 Configure 也会冒泡到这里
+        try:
+            pos = (self.root.winfo_rootx(), self.root.winfo_rooty(),
+                   self.root.winfo_width(), self.root.winfo_height())
+        except Exception:
+            return
+        if self._glass_pos is not None and pos == self._glass_pos:
+            return                      # 尺寸/位置都没变（只是重绘）
+        if self._glass_job:
+            try:
+                self.root.after_cancel(self._glass_job)
+            except Exception:
+                pass
+        self._glass_job = self.root.after(380, self._refresh_glass)
+
+    def _refresh_glass(self):
+        """把窗口临时变透明再抓屏 —— 否则抓到的全是自己那层不透明的画布。"""
+        self._glass_job = None
+        if self._glass_busy:
+            return
+        try:
+            if not self.root.winfo_viewable() or self.root.state() != "normal":
+                return
+        except Exception:
+            return
+        self._glass_busy = True
+        try:
+            # 0.01 而不是 0：个别驱动在 alpha=0 时会丢窗口状态（任务栏闪一下）
+            self.root.attributes("-alpha", 0.01)
+            self.root.update_idletasks()
+            self._capture_glass()
+        except Exception:
+            pass
+        finally:
+            try:
+                self.root.attributes("-alpha", 1.0)
+            except Exception:
+                pass
+            self._glass_busy = False
+        # 只换背景那一层，不重建页面：重建会把用户正在拖的滑块/打开的下拉拆掉
+        try:
+            W = max(self.body.winfo_width(), 640)
+            H = max(self.body.winfo_height(), 520)
+            self._draw_glass(W, H)
+            self._render_sidebar(H)
+        except Exception:
+            self.render()
 
     def _glass_full(self, W, H):
         if self._glass_raw is None:
@@ -413,7 +512,18 @@ class AppWindow:
             return
         self._img_body = ImageTk.PhotoImage(full.crop((SIDE_W, 0, SIDE_W + W, H)))
         self._img_side = ImageTk.PhotoImage(full.crop((0, 0, SIDE_W, H)))
-        self.body.create_image(0, 0, image=self._img_body, anchor="nw")
+        # 复用同一个背景图元：移动窗口后只需换图，不再往画布上叠一张新图
+        # （新图在最上层，会把整页内容盖住）
+        if getattr(self, "_bg_id", None) is None:
+            self._bg_id = self.body.create_image(0, 0, image=self._img_body,
+                                                 anchor="nw")
+        else:
+            try:
+                self.body.itemconfigure(self._bg_id, image=self._img_body)
+                self.body.tag_lower(self._bg_id)
+            except Exception:
+                self._bg_id = self.body.create_image(0, 0, image=self._img_body,
+                                                     anchor="nw")
 
     # ---------------------------------------------------------------- 渲染
     def render(self):
@@ -430,6 +540,7 @@ class AppWindow:
         except Exception:
             pass
         self.body.delete("all")
+        self._bg_id = None          # 上面的 delete("all") 已经把背景图元删掉了
         ui_kit.reset_cache()
         self._hits = []
         self._hover = None
@@ -746,8 +857,15 @@ class AppWindow:
             scaling = float(self.root.tk.call("tk", "scaling"))
         except Exception:
             scaling = 1.0
+        try:
+            # 运行中改系统缩放 / 换显示器时 tk scaling 未必变（它只在启动时定），
+            # 但实际每英寸像素数变了 —— 只按 scaling 缓存会让名单最后一行半行截断
+            dpi = round(float(self.root.winfo_fpixels("1i")), 1)
+        except Exception:
+            dpi = 0.0
+        cache_key = (scaling, dpi)
         cached = getattr(AppWindow, "_row_metrics", None)
-        if cached and cached[0] == scaling:
+        if cached and cached[0] == cache_key:
             return cached[1], cached[2]
         try:
             one = tk.Listbox(self.root, font=(FONT, 10), height=1)
@@ -757,7 +875,7 @@ class AppWindow:
             h2 = two.winfo_reqheight()
             two.destroy()
             row = max(10, h2 - h1)
-            AppWindow._row_metrics = (scaling, row, max(0, h1 - row))
+            AppWindow._row_metrics = (cache_key, row, max(0, h1 - row))
             return row, max(0, h1 - row)
         except Exception:
             return 24, 4
@@ -941,6 +1059,17 @@ class AppWindow:
                % int(_latency_ms(self.config.get("block_ms", 15))),
                9, pal["dim"])
 
+        ay = cy + 470
+        p.card(x, ay, w, 96)
+        p.text(x + 24, ay + 20, "外观", 11, bold=True)
+        p.help(x + 24 + ui_kit.text_width("外观", 11, True) + 12, ay + 20,
+               "「跟随系统」读的是 Windows 设置 → 个性化 → 颜色里的「应用模式」；"
+               "手动固定后就不再跟随。")
+        mode = str(self.config.get("ui_theme", "auto") or "auto").lower()
+        idx = {"auto": 0, "light": 1, "dark": 2}.get(mode, 0)
+        p.segment(x + 24, ay + 50, 258, 30, ["跟随系统", "浅色", "深色"], idx,
+                  self._on_ui_theme)
+
     # ---------------------------------------------------------------- 实时刷新
     def _mmap(self, v):
         mx0, mx1, _ = self.meter
@@ -1096,9 +1225,25 @@ class AppWindow:
         try:
             self._poll_once()
         except Exception:
-            pass
+            # 以前是 except: pass —— 界面数值突然不刷新时，日志里一条线索都没有。
+            # 限频 30 秒，避免稳定异常把日志刷爆。
+            now = time.time()
+            if now - self._poll_err_at > 30.0:
+                self._poll_err_at = now
+                self._log("界面刷新异常：\n" + traceback.format_exc())
         try:
             self.root.after(220, self._poll)
+        except Exception:
+            pass
+
+    def _log(self, msg):
+        """界面进程也写同一份运行日志（带 [界面] 前缀），排查时两边时间线对得上。"""
+        try:
+            path = os.path.join(os.path.dirname(self.config.path),
+                                "音频均衡器.log")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("%s  [界面] %s\n"
+                        % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
         except Exception:
             pass
 
@@ -1123,12 +1268,22 @@ class AppWindow:
         if now - getattr(self, "_last_theme_check", 0.0) > 2.0:
             self._last_theme_check = now
             try:
-                if theme.system_dark() != self.dark:
+                # 手动固定深/浅时不去看系统（否则用户的选择会被系统设置覆盖）
+                mode = str(self.config.get("ui_theme", "auto") or "auto").lower()
+                if mode in ("auto", "") and theme.system_dark() != self.dark:
                     self.apply_theme()
             except Exception:
                 pass
         self._follow_devices()
         self._follow_config()
+        # 核心报「所选输出设备找不到」时直接弹一条脚注：不然用户只会觉得
+        # 「换了设备还是旧的声音」，而界面上什么提示都没有。
+        warn = (self.engine.status or {}).get("device_warning")
+        if warn and warn != getattr(self, "_warn_seen", None):
+            self._warn_seen = warn
+            self._set_foot(warn, self.pal["err"], hold=8.0)
+        elif not warn:
+            self._warn_seen = None
         # 设备列表变了：正在拖控件就先挂着，松手（_active 变 None）后再重绘，
         # 否则滑块会被从手底下拆掉、弹回旧值
         if self._devices_dirty and self._active is None:
@@ -1154,13 +1309,20 @@ class AppWindow:
         self._devices_dirty = True      # 由 _poll_once 在合适时机重绘
 
     def _follow_config(self):
-        """托盘 / 设备守护改了配置时，界面跟着变（不反向写配置）。"""
+        """托盘 / 设备守护改了配置时，界面跟着变（不反向写配置）。
+
+        只在「配置里的值真的变了」时才同步控件：以前是拿控件当前值和配置比对，
+        用户在下拉框里选好新设备、写盘还没完成（或者写失败）时，220ms 后就被
+        无声地改回旧值 —— 用户看到的就是「选了新设备，实际还在用旧的」。
+        """
         try:
             out_cfg = self.config.get("output_device", "") or ""
-            if (self.var_output.get() or "") != out_cfg:
+            if out_cfg != self._cfg_out_seen:
+                self._cfg_out_seen = out_cfg
                 self.var_output.set(out_cfg)
             in_cfg = self.config.get("input_device", "") or ""
-            if (self.var_input.get() or "") != in_cfg:
+            if in_cfg != self._cfg_in_seen:
+                self._cfg_in_seen = in_cfg
                 self.var_input.set(in_cfg)
         except Exception:
             pass
@@ -1664,10 +1826,11 @@ class AppWindow:
             self.render()
 
     def _apply_device(self):
-        new_in = self.var_input.get()
-        new_out = self.var_output.get()
-        if (new_in == (self.config.get("input_device", "") or "")
-                and new_out == (self.config.get("output_device", "") or "")):
+        new_in = (self.var_input.get() or "").strip()
+        new_out = (self.var_output.get() or "").strip()
+        old_in = (self.config.get("input_device", "") or "").strip()
+        old_out = (self.config.get("output_device", "") or "").strip()
+        if new_in == old_in and new_out == old_out:
             # 选的是同一个设备：没必要白白断一次声音
             self._set_foot("设备没有变化", self.pal["sub"], hold=2.0)
             return
@@ -1675,8 +1838,22 @@ class AppWindow:
             "input_device": new_in,
             "output_device": new_out,
         })
-        self.engine.request_reload()
+        # 设备是「改完马上要生效」的配置，别等 0.4 秒的自动保存窗口 ——
+        # 那段时间里核心进程若正好也在写配置，合并时可能把这次改动挤掉。
+        ok = self.config.save_now()
+        self._cfg_in_seen, self._cfg_out_seen = new_in, new_out
+        # 显式叫核心重连。只靠 config.json 的 mtime 不够稳：核心自己写配置的
+        # 那几百毫秒里 load() 会跳过脏键，那次改动就永远读不到了。
+        try:
+            ipc.set_event(ipc.EV_RELOAD)
+        except Exception:
+            pass
         self._mark_change()
+        if not ok:
+            self._set_foot("设备设置没能保存：%s"
+                           % (self.config.save_error or "未知错误"),
+                           self.pal["err"], hold=6.0)
+            return
         self._set_foot("已应用设备设置，正在重连…", self.pal["warn"], hold=4.0)
 
     # ---------------------------------------------------------------- 窗口

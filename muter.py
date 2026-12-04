@@ -325,10 +325,12 @@ class Muter:
             if okey:
                 key = okey               # 会话标识变过：后面的记录都用迁移后的键
                 seen.add(key)            # 迁移后的键也算「本轮见过」，否则会被末尾清理掉
-            if (listed and key not in self._orig and name
+            if (key not in self._orig and name
                     and raw <= 0.01 and name in self._saved):
                 # 上一次运行把它压成了 0，Windows 也把这个 0 记住了（程序重启
                 # 后会话音量还是 0）。原值从状态文件里取回来，否则前台也算 0。
+                # 注意这里不能要求「它还在静音名单里」：用户删掉名单时核心进程
+                # 可能没在跑，重启后这条记录是唯一能把声音还回去的线索。
                 self._orig[key] = (self._saved[name],
                                    int(getattr(s, "ProcessId", 0) or 0), name)
             if listed and is_foreground:
@@ -400,8 +402,26 @@ class Muter:
         self.muted = list(dict.fromkeys(muted))[:5]
         self._remember(now)
 
-    def restore(self):
-        for s in self._sessions or self._enum():
+    def pending_restore(self):
+        """还有没有「压低过、但没还原」的会话（退出兜底判断用）。"""
+        return bool(self._orig)
+
+    def restore(self, rebind=False):
+        """把「我们压低过的」会话还原；还原成功一条就丢一条记录。
+
+        rebind=True：先重新枚举一遍会话再还原。退出兜底会从另一个线程调它 ——
+        手里那批 COM 会话对象属于创建它的 STA，跨线程调用只会得到
+        RPC_E_WRONG_THREAD（以前被 except 吞掉，音量就永久停在 0）；
+        重新枚举出来的才是本线程能用的对象。
+        """
+        if rebind:
+            ensure_com()
+            try:
+                self._sessions = self._enum()
+            except Exception:
+                self._sessions = []
+        done = []
+        for s in (self._sessions or self._enum()):
             try:
                 if not (s.SimpleAudioVolume and s.ProcessId):
                     continue
@@ -422,13 +442,23 @@ class Muter:
                 except Exception:
                     cur = None
                 if last is not None and cur is not None and abs(cur - last) > 0.05:
+                    done.append(okey)
                     continue
                 if cur is None or abs(cur - orig) > 0.005:
                     s.SimpleAudioVolume.SetMasterVolume(orig, None)
+                done.append(okey)
             except Exception:
+                # 失败的这条留在 _orig 里：下一轮 tick / restore 还会再试，
+                # 以前不管成没成一律清空，一次 COM 抖动就把还原依据丢了。
                 continue
-        self._vol.clear()
-        self._orig.clear()
+        for k in done:
+            self._orig.pop(k, None)
+            self._vol.pop(k, None)
+        # 进程已经不在的记录也别一直留着（pid 复用后会误导下一轮）
+        for k, rec in list(self._orig.items()):
+            if not _pid_alive(rec[1]):
+                self._orig.pop(k, None)
+                self._vol.pop(k, None)
         self.muted = []
         self.controlled = 0
 

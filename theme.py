@@ -1,14 +1,15 @@
-"""主题：亚克力窗口 + 跟随系统深色/浅色。
+"""主题：亚克力窗口 + 跟随系统深色（也可手动固定深/浅）。
 
-亚克力不是一个开关，是三层叠出来的：
-  1) DWM 给窗口挂上 acrylic 背板（Win11: DWMWA_SYSTEMBACKDROP_TYPE=3；
+这里的「亚克力」由三层拼出来，缺一层就能看出区别：
+  1) DWM 给窗口挂背板（Win11: DWMWA_SYSTEMBACKDROP_TYPE=3；
      Win10 退回 SetWindowCompositionAttribute 的 ACCENT_ENABLE_ACRYLICBLURBEHIND）；
-  2) 把整个窗口设成轻微半透明 —— 只做第 1 步的话 Tk 会把客户区涂成不透明，
-     模糊层完全露不出来（这是网上很多「tk 亚克力」教程失效的原因）；
-  3) 标题栏也切到深色，否则浅色标题栏配深色界面特别割裂。
+  2) 标题栏切到深色 / 指定标题栏底色，否则浅色标题栏配深色界面特别割裂；
+  3) 客户区不依赖 DWM 的模糊：Tk 会把 Canvas 涂成不透明，实测 DWM 的模糊
+     一条也透不过来。所以真正的"毛玻璃"是 gui._capture_glass 抓屏 + 高斯模糊
+     + 加色调铺成底色（窗口移动/缩放后会重新抓，见 _on_root_configure）。
 
-注意：半透明是整窗叠加（-alpha），所以控件颜色要先按自己的底色画好，
-不能指望 Tk 支持「半透明控件」。
+也就是说：-alpha 必须保持 1.0。整窗半透明会让文字跟着发灰（Tk 没有
+"半透明控件"），得不偿失；背景的模糊效果由第 3 层负责。
 """
 import ctypes
 import sys
@@ -22,10 +23,10 @@ DARK = {
     "line": "#333945",
     "text": "#eef1f7",
     "sub": "#9aa3b2",
-    "dim": "#6f7887",
+    "dim": "#8a93a1",          # 3.36:1 太糊（10px 提示字），提到 4.8:1（card 上）
     "accent": "#4d8dff",
     "accent_dim": "#3a5b96",
-    "on_accent": "#ffffff",
+    "on_accent": "#0b1020",    # 深色主题的 accent 偏亮，白字只有 3.2:1；用深字 5.9:1
     "track": "#3a414e",
     "ok": "#3ecf8e",
     "warn": "#f5a524",
@@ -39,9 +40,9 @@ LIGHT = {
     "card2": "#f2f4f9",
     "line": "#e3e7ef",
     "text": "#1a1e26",
-    "sub": "#6b7382",
-    "dim": "#98a0ae",
-    "accent": "#2f6bff",
+    "sub": "#575f6d",
+    "dim": "#6b7382",          # 原来 #98a0ae 只有 2.3:1，浅色下几乎看不清
+    "accent": "#2662ef",       # 原来的 #2f6bff 配白字只有 4.50:1，压线；这个 5.15:1
     "accent_dim": "#b9cdff",
     "on_accent": "#ffffff",
     "track": "#dfe4ed",
@@ -52,6 +53,7 @@ LIGHT = {
 }
 
 _cache = {}
+_last_dark = None          # 上一次成功读到的系统外观（读注册表失败时沿用）
 
 
 def palette(dark=None):
@@ -61,16 +63,22 @@ def palette(dark=None):
 
 
 def system_dark():
-    """系统「应用模式」是不是深色。读不到就当深色（本程序主打深色）。"""
+    """系统「应用模式」是不是深色。
+
+    读不到时沿用上一次成功读到的值（没有就按深色，本程序主打深色）：
+    注册表偶发读取失败时界面会从浅色闪成深色再切回来，很难看。
+    """
+    global _last_dark
     try:
         import winreg
         k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
         v, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
         winreg.CloseKey(k)
-        return int(v) == 0
+        _last_dark = (int(v) == 0)
+        return _last_dark
     except Exception:
-        return True
+        return True if _last_dark is None else _last_dark
 
 
 # ---------- 亚克力 ----------
@@ -108,8 +116,12 @@ def _hex_to_bgr(color, alpha=0xCC):
     return (alpha << 24) | (b << 16) | (g << 8) | r
 
 
-def apply_acrylic(root, dark, alpha=0.94):
-    """给窗口挂亚克力背板 + 深色标题栏。失败就静默降级（不影响功能）。"""
+def apply_acrylic(root, dark, alpha=1.0):
+    """给窗口挂亚克力背板 + 深色标题栏。失败就静默降级（不影响功能）。
+
+    alpha 固定 1.0：整窗半透明会让 Tk 把文字一起变灰（没有"半透明控件"），
+    而背景的模糊由 gui._capture_glass 负责，不需要靠窗口透明度透出来。
+    """
     try:
         hwnd = _hwnd(root)
         dwm = ctypes.windll.dwmapi
@@ -154,6 +166,11 @@ def apply_acrylic(root, dark, alpha=0.94):
 def _win10_blur(hwnd, dark):
     try:
         user32 = ctypes.windll.user32
+        # 和 _hwnd() 里一样：64 位下 HWND 必须走 c_void_p，
+        # 用默认 c_int 会被截断，亚克力静默失效（现象和「没效果」一模一样）
+        user32.SetWindowCompositionAttribute.restype = ctypes.c_int
+        user32.SetWindowCompositionAttribute.argtypes = [ctypes.c_void_p,
+                                                         ctypes.c_void_p]
         policy = _ACCENT_POLICY()
         policy.AccentState = 4                    # ACCENT_ENABLE_ACRYLICBLURBEHIND
         policy.AccentFlags = 2
@@ -162,13 +179,19 @@ def _win10_blur(hwnd, dark):
         data.Attribute = 19                       # WCA_ACCENT_POLICY
         data.SizeOfData = ctypes.sizeof(policy)
         data.Data = ctypes.cast(ctypes.byref(policy), ctypes.c_void_p)
-        user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
+        user32.SetWindowCompositionAttribute(ctypes.c_void_p(int(hwnd)),
+                                             ctypes.byref(data))
     except Exception:
         pass
 
 
 def set_dpi_aware():
-    """不做 DPI 感知的话，125% 缩放下整个界面会被系统拉糊。"""
+    """System DPI 感知（100%→200% 整档缩放清晰，界面不被系统拉糊）。
+
+    为什么不用 Per-Monitor V2：Tk 8.6 不处理 WM_DPICHANGED，窗口拖到不同缩放的
+    显示器上会整体错位（控件、画布、抓屏坐标全部对不上）。代价是混合 DPI 多屏时
+    窗口在副屏会被 DWM 位图拉伸、略糊 —— 本程序窗口固定不大，可以接受。
+    """
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
         return

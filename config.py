@@ -3,6 +3,7 @@
 改动不再每次立刻写盘：拖动滑块时 0.4 秒内的所有改动会合并成一次写入
 （内存里立刻生效，引擎/静音模块下一次取快照就看到了），程序退出时强制落盘。
 """
+import contextlib
 import copy
 import json
 import os
@@ -10,6 +11,20 @@ import sys
 import tempfile
 import threading
 import time
+
+# 跨进程写锁。核心进程（设备守护）和界面进程各持一份完整快照，
+# 两边都会「读盘 → 合并自己改的键 → 原子替换」；没有跨进程锁时这是典型的
+# read-modify-write 竞态：界面刚把 output_device 写成新耳机，核心恰好在这
+# 0.4 秒里写自己的 output_device，后写的一方把前一方整份覆盖掉。
+# 表现就是「在界面里换了设备，过一会儿自己又变回去」。
+try:
+    import msvcrt as _msvcrt
+except Exception:            # 非 Windows（只用于本地调试）
+    _msvcrt = None
+try:
+    import fcntl as _fcntl
+except Exception:
+    _fcntl = None
 
 DEFAULTS = {
     # 均衡
@@ -98,6 +113,8 @@ DEFAULTS = {
     ],
     # 界面
     "start_minimized": False,
+    # 外观：auto = 跟随系统「应用模式」；light / dark = 手动固定
+    "ui_theme": "auto",
     "window_size": "940x790",
 }
 
@@ -127,6 +144,52 @@ def app_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
+
+
+@contextlib.contextmanager
+def _file_lock(path, timeout=2.0):
+    """给配置文件加一个跨进程独占锁（拿不到也继续，宁可竞争也别丢改动）。
+
+    为什么要单独一个 .lock 文件：config.json 本身每次都是「写临时文件 + 原子替换」，
+    文件句柄会被换成新的，锁在它身上等于没锁。
+    """
+    f = None
+    try:
+        f = open(path, "a+b")
+    except Exception:
+        yield
+        return
+    locked = False
+    try:
+        deadline = time.time() + max(0.0, float(timeout))
+        while True:
+            try:
+                if _msvcrt is not None:
+                    f.seek(0)
+                    _msvcrt.locking(f.fileno(), _msvcrt.LK_NBLCK, 1)
+                elif _fcntl is not None:
+                    _fcntl.flock(f.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    break
+                time.sleep(0.01)
+        yield
+    finally:
+        if locked:
+            try:
+                if _msvcrt is not None:
+                    f.seek(0)
+                    _msvcrt.locking(f.fileno(), _msvcrt.LK_UNLCK, 1)
+                elif _fcntl is not None:
+                    _fcntl.flock(f.fileno(), _fcntl.LOCK_UN)
+            except Exception:
+                pass
+        try:
+            f.close()
+        except Exception:
+            pass
 
 
 class Config:
@@ -191,45 +254,48 @@ class Config:
         # 「运行中调好的，重启后又变了」。没脏键一律不写。
         if exists and not keys:
             return True
-        # 核心进程（设备守护）和界面进程各持一份完整快照。以前谁后写谁整份覆盖：
-        # 守护刚把 output_device 改成新耳机，界面关窗时用旧快照又改回去了。
-        # 现在只把自己改动过的键合并进磁盘上的最新内容，其余键以磁盘为准。
-        if keys and exists:
-            try:
-                with open(self.path, "r", encoding="utf-8-sig") as f:
-                    disk = json.load(f)
-                if isinstance(disk, dict):
-                    for k in keys:
-                        if k in data:
-                            disk[k] = data[k]
-                    # 旧版本写过、这一版已经删掉的键（如 mute_others_in_game）
-                    # 不要再写回磁盘，否则它会一直躺在配置里被误以为还生效
-                    data = {k: v for k, v in disk.items() if k in DEFAULTS}
-            except Exception:
-                pass
-        tmp = None
-        try:
-            folder = os.path.dirname(self.path) or "."
-            fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
-            tmp = None
-            with self._lock:
-                if self._version == ver:
-                    self._dirty_keys.clear()
-            self.save_error = None
-            self.saved_at = time.time()
-            return True
-        except Exception as exc:
-            self.save_error = str(exc)
-            return False
-        finally:
-            if tmp:
+        # 跨进程锁包住「读盘 → 合并 → 替换」整个过程：两个进程同时保存时，
+        # 谁先读到旧文件、谁后替换，决定了另一边会不会被覆盖。
+        with _file_lock(self.path + ".lock"):
+            # 核心进程（设备守护）和界面进程各持一份完整快照。以前谁后写谁整份覆盖：
+            # 守护刚把 output_device 改成新耳机，界面关窗时用旧快照又改回去了。
+            # 现在只把自己改动过的键合并进磁盘上的最新内容，其余键以磁盘为准。
+            if keys and exists:
                 try:
-                    os.unlink(tmp)
+                    with open(self.path, "r", encoding="utf-8-sig") as f:
+                        disk = json.load(f)
+                    if isinstance(disk, dict):
+                        for k in keys:
+                            if k in data:
+                                disk[k] = data[k]
+                        # 旧版本写过、这一版已经删掉的键（如 mute_others_in_game）
+                        # 不要再写回磁盘，否则它会一直躺在配置里被误以为还生效
+                        data = {k: v for k, v in disk.items() if k in DEFAULTS}
                 except Exception:
                     pass
+            tmp = None
+            try:
+                folder = os.path.dirname(self.path) or "."
+                fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.path)
+                tmp = None
+                with self._lock:
+                    if self._version == ver:
+                        self._dirty_keys.clear()
+                self.save_error = None
+                self.saved_at = time.time()
+                return True
+            except Exception as exc:
+                self.save_error = str(exc)
+                return False
+            finally:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except Exception:
+                        pass
 
     def get(self, key, default=None):
         with self._lock:

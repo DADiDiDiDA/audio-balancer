@@ -453,15 +453,24 @@ class Engine:
         return names
 
     def _pick_output(self, cfg):
-        want = (cfg.get("output_device") or "").strip().lower()
+        want = (cfg.get("output_device") or "").strip()
         speakers = sc.all_speakers()
         if want:
+            low = want.lower()
             for s in speakers:
-                if s.name.lower() == want:
+                if (s.name or "").strip().lower() == low:
+                    self.status.pop("device_warning", None)
                     return s
             for s in speakers:
-                if want in s.name.lower():
+                if low in (s.name or "").lower():
+                    self.status.pop("device_warning", None)
                     return s
+            # 配的设备现在枚举不到（拔掉了 / 改名了 / 被禁用）：绝不能默默换一个 ——
+            # 用户看到的就是「选了新设备，声音还在旧的上面」，而日志里什么都没有。
+            self.status["device_warning"] = (
+                "找不到所选输出设备「%s」，已临时改用其它设备" % want)
+        else:
+            self.status.pop("device_warning", None)
         healthy = self._healthy_names()
         real = [s for s in speakers if not is_virtual(s.name)]
         for s in real:

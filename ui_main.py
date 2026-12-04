@@ -113,10 +113,20 @@ def _watch_events(cmds):
     import ctypes
     show = ipc.create_event(ipc.EV_UI_SHOW)
     quit_ev = ipc.create_event(ipc.EV_UI_QUIT)
+    if not show and not quit_ev:
+        # 句柄建不出来时 WaitForSingleObject(0) 每次都立刻失败 —— 这个循环会
+        # 100% 占满一个核，而且托盘「打开主界面」完全没反应。退出还有
+        # _watch_status 的「状态文件太旧」兜底，这里直接放弃监听即可。
+        return
     k32 = ctypes.windll.kernel32
+    # 64 位下句柄是指针：不声明 argtypes 会被截成 32 位，事件可能永远等不到
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    k32.WaitForSingleObject.restype = ctypes.c_uint
     while True:
         # 分别等两个事件：都复位后继续等（0.05s 轮询，不占 CPU）
         for h, cmd in ((show, "show"), (quit_ev, "quit")):
+            if not h:
+                continue
             if k32.WaitForSingleObject(h, 0) == 0:
                 cmds.put(cmd)
         time.sleep(0.05)

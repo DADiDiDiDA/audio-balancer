@@ -1,0 +1,320 @@
+# -*- coding: utf-8 -*-
+"""v1.8.9 回归：换输出设备真的会换 + 配置跨进程锁 + 还原不丢记录。
+
+用法：python verify_device_switch.py
+不启动引擎、不写真实配置、不改注册表（会建一个临时 Tk 窗口）。
+"""
+import json
+import os
+import queue
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import theme  # noqa: E402
+
+theme.set_dpi_aware()
+
+import muter as M  # noqa: E402
+from config import Config  # noqa: E402
+
+PASS, FAIL = 0, 0
+
+
+def check(name, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("  PASS  " + name)
+    else:
+        FAIL += 1
+        print("  FAIL  " + name + ("  " + str(extra) if extra else ""))
+
+
+TMP = tempfile.mkdtemp(prefix="ab_dev_")
+
+
+def new_cfg(name="config.json", data=None):
+    p = os.path.join(TMP, name)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(data or {}, f)
+    return Config(path=p)
+
+
+print("== 1) 配置跨进程锁：两个实例并发保存不互相覆盖 ==")
+p = os.path.join(TMP, "shared.json")
+with open(p, "w", encoding="utf-8") as f:
+    json.dump({"target_lufs": -18.0, "output_device": ""}, f)
+a, b = Config(path=p), Config(path=p)
+errs = []
+
+
+def worker(cfg, key, val, n):
+    for i in range(n):
+        cfg.set(key, val(i))
+        if not cfg.save():
+            errs.append(cfg.save_error)
+
+
+t1 = threading.Thread(target=worker, args=(a, "target_lufs", lambda i: -30.0 + i, 40))
+t2 = threading.Thread(target=worker, args=(b, "output_device", lambda i: "设备%d" % i, 40))
+t1.start()
+t2.start()
+t1.join()
+t2.join()
+disk = json.load(open(p, encoding="utf-8"))
+check("两个键都在（没有整份覆盖）", "target_lufs" in disk and "output_device" in disk, disk)
+check("两边最后写的值都落盘了",
+      disk["target_lufs"] == -30.0 + 39 and disk["output_device"] == "设备39", disk)
+check("保存过程没有报错", not errs, errs[:2])
+check("锁文件建在配置旁边", os.path.exists(p + ".lock"), os.listdir(TMP))
+
+
+print("== 2) 名单里删掉 + 重启后，靠 mute_state.json 还原 ==")
+
+
+class FakeProc:
+    def __init__(self, name):
+        self._name = name
+
+    def name(self):
+        return self._name
+
+
+class FakeVol:
+    def __init__(self, v):
+        self.v = float(v)
+
+    def GetMasterVolume(self):
+        return self.v
+
+    def SetMasterVolume(self, v, ctx=None):
+        self.v = float(v)
+
+
+class FakeSess:
+    def __init__(self, ident, pid, vol, name=None, break_set=False):
+        self.InstanceIdentifier = ident
+        self.ProcessId = pid
+        self.DisplayName = ident
+        self.SimpleAudioVolume = FakeVol(vol)
+        self.Process = FakeProc(name or ident)
+        self.break_set = break_set
+
+    def __getattribute__(self, item):
+        return object.__getattribute__(self, item)
+
+
+cfg2 = new_cfg("mute.json", {"mute_games": []})
+state = os.path.join(TMP, "mute_state.json")
+with open(state, "w", encoding="utf-8") as f:
+    json.dump({"volumes": {"game.exe": 0.42}}, f)
+mt = M.Muter(cfg2)
+M.foreground_info = lambda: ("", 0)
+M._pid_alive = lambda pid: True            # 测试里的 pid 是编的，别被「进程已退出」清掉
+s = FakeSess("game.exe", 4321, 0.0)
+mt._sessions = [s]
+mt._last_enum = time.time()                # 别在 tick 里重新枚举，覆盖掉注入的会话
+mt.tick(time.time())
+check("不在名单里也会用记录的音量还原（删名单后不再永久静音）",
+      abs(s.SimpleAudioVolume.v - 0.42) < 0.02, s.SimpleAudioVolume.v)
+
+
+print("== 3) restore 只丢还原成功的记录 ==")
+cfg3 = new_cfg("mute3.json", {"mute_games": []})
+mt3 = M.Muter(cfg3)
+ok_s = FakeSess("ok.exe", 5001, 0.0)
+bad_s = FakeSess("bad.exe", 5002, 0.0)
+
+
+def boom(v, ctx=None):
+    raise RuntimeError("RPC_E_WRONG_THREAD")
+
+
+bad_s.SimpleAudioVolume.SetMasterVolume = boom
+mt3._sessions = [ok_s, bad_s]
+mt3._orig = {"ok.exe": (0.8, 5001, "ok.exe"), "bad.exe": (0.6, 5002, "bad.exe")}
+mt3._vol = {"ok.exe": 0.0, "bad.exe": 0.0}
+mt3.restore()
+check("成功的还原了", abs(ok_s.SimpleAudioVolume.v - 0.8) < 1e-6, ok_s.SimpleAudioVolume.v)
+check("失败的记录留着等下一轮", "bad.exe" in mt3._orig, list(mt3._orig))
+check("成功的记录清掉了", "ok.exe" not in mt3._orig, list(mt3._orig))
+
+
+print("== 4) 找不到所选输出设备 → 有明确提示，而不是默默用别的 ==")
+import engine as E  # noqa: E402
+
+cfg4 = new_cfg("dev.json", {})
+eng = E.Engine(cfg4)
+
+
+class Spk:
+    def __init__(self, name):
+        self.name = name
+
+
+class FakeSC:
+    def all_speakers(self):
+        return [Spk("扬声器 (Realtek(R) Audio)"), Spk("耳机 (2- Realtek(R) Audio)")]
+
+
+E.sc = FakeSC()
+eng._healthy_names = lambda: set()
+cfg4.set("output_device", "耳机 (QCY H3S)")
+got = eng._pick_output(cfg4)
+check("回退到某个可用设备（不至于没声音）",
+      got.name in ("扬声器 (Realtek(R) Audio)", "耳机 (2- Realtek(R) Audio)"), got.name)
+check("状态里带「找不到所选设备」提示",
+      "QCY" in (eng.status.get("device_warning") or ""), eng.status.get("device_warning"))
+cfg4.set("output_device", "耳机 (2- Realtek(R) Audio)")
+got = eng._pick_output(cfg4)
+check("选中的设备能精确匹配", got.name == "耳机 (2- Realtek(R) Audio)", got.name)
+check("精确匹配后提示清掉", not eng.status.get("device_warning"),
+      eng.status.get("device_warning"))
+cfg4.set("output_device", "realtek(r) audio")
+got = eng._pick_output(cfg4)
+check("名称大小写/空格不影响匹配", got.name == "扬声器 (Realtek(R) Audio)", got.name)
+
+
+print("== 5) 界面：选了设备不会被 220ms 的配置轮询改回去 ==")
+import tkinter as tk  # noqa: E402
+import autostart  # noqa: E402
+import gui as G  # noqa: E402
+
+autostart.is_enabled = lambda: False
+autostart.set_enabled = lambda v: None
+
+
+class FakeEngine:
+    def __init__(self):
+        self.status = {"inputs": ["CABLE In 16ch (VB-Audio Virtual Cable)"],
+                       "outputs": ["耳机 (2- Realtek(R) Audio)",
+                                   "扬声器 (QCY H3S)"],
+                       "output": "耳机 (2- Realtek(R) Audio)"}
+
+    def list_inputs(self):
+        return list(self.status["inputs"])
+
+    def list_outputs(self):
+        return list(self.status["outputs"])
+
+    def request_reload(self):
+        pass
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class FakeMuter:
+    in_game = False
+    foreground = ""
+    controlled = 0
+    muted = []
+
+    def restore(self):
+        pass
+
+
+class FakeGuard:
+    def status(self):
+        return {}
+
+    def stop(self):
+        pass
+
+
+cfg5 = new_cfg("ui.json", {"output_device": "耳机 (2- Realtek(R) Audio)"})
+root = tk.Tk()
+root.geometry("940x790+0+0")
+app = G.AppWindow(root, cfg5, FakeEngine(), FakeMuter(), queue.Queue(),
+                  guard=FakeGuard())
+root.update()
+
+app.page = "device"
+app.render()
+root.update()
+
+app.var_output.set("扬声器 (QCY H3S)")
+app._follow_config()
+check("轮询不会把用户刚选的设备改回旧值",
+      app.var_output.get() == "扬声器 (QCY H3S)", app.var_output.get())
+
+sent = []
+G.ipc.set_event = lambda name: sent.append(name) or True
+app._apply_device()
+check("应用后写进配置", cfg5.get("output_device") == "扬声器 (QCY H3S)",
+      cfg5.get("output_device"))
+check("应用后立刻落盘（不必等 0.4 秒）",
+      json.load(open(cfg5.path, encoding="utf-8"))["output_device"]
+      == "扬声器 (QCY H3S)", json.load(open(cfg5.path, encoding="utf-8"))["output_device"])
+check("应用后通知核心立刻重连", any("Reload" in str(x) for x in sent), sent)
+app._follow_config()
+check("应用后轮询也不再动它", app.var_output.get() == "扬声器 (QCY H3S)",
+      app.var_output.get())
+
+# 外部（设备守护 / 托盘）改了配置 → 界面要跟着变
+cfg5.set("output_device", "耳机 (2- Realtek(R) Audio)")
+app._follow_config()
+check("外部改了设备，界面跟着换",
+      app.var_output.get() == "耳机 (2- Realtek(R) Audio)", app.var_output.get())
+
+
+print("== 6) 外观：可以手动固定深/浅 ==")
+app._on_ui_theme(1)                      # 浅色
+root.update()
+check("选浅色后配置记住了", cfg5.get("ui_theme") == "light", cfg5.get("ui_theme"))
+check("选浅色后界面真的变浅", app.dark is False and app.pal is theme.LIGHT, app.dark)
+app._on_ui_theme(0)                      # 跟随系统
+root.update()
+check("跟随系统时按系统取值", app.dark == theme.system_dark(), app.dark)
+check("配置回到 auto", cfg5.get("ui_theme") == "auto", cfg5.get("ui_theme"))
+
+print("== 7) 读不到系统外观时沿用上一次，不闪成深色 ==")
+v0 = theme.system_dark()
+real_winreg = sys.modules.get("winreg")
+
+
+class BadWinreg:
+    HKEY_CURRENT_USER = 0
+
+    def OpenKey(self, *a):
+        raise OSError("boom")
+
+
+sys.modules["winreg"] = BadWinreg()
+check("异常时保持上一次的值", theme.system_dark() == v0, theme.system_dark())
+if real_winreg is not None:
+    sys.modules["winreg"] = real_winreg
+
+
+print("== 8) 配色对比度（正文 ≥ 4.5，大字号 ≥ 3.0） ==")
+
+
+def _lum(h):
+    c = [int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+    c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def _cr(a, b):
+    la, lb = _lum(a), _lum(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+for pal_name, pal in (("深色", theme.DARK), ("浅色", theme.LIGHT)):
+    for fg_key, bg_key, lo in (("text", "bg", 4.5), ("sub", "card", 4.5),
+                               ("dim", "card", 4.5), ("on_accent", "accent", 4.5)):
+        r = _cr(pal[fg_key], pal[bg_key])
+        check("%s %s/%s 对比度 %.2f ≥ %.1f" % (pal_name, fg_key, bg_key, r, lo),
+              r >= lo, "%.2f" % r)
+
+root.destroy()
+print()
+print("通过 %d · 失败 %d" % (PASS, FAIL))
+sys.exit(1 if FAIL else 0)

@@ -167,6 +167,8 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
     rdp_restored = False
     last_muted = ()
     was_muted = False
+    last_out = None
+    last_warn = None
     devices = {"inputs": [], "outputs": []}
     try:
         mtime = os.path.getmtime(config.path)
@@ -174,7 +176,11 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
         mtime = 0.0
     keys = ("input_device", "output_device", "block_ms", "use_windows_volume",
             "downmix", "rdp_takeover")
+    labels = {"input_device": "监听输入", "output_device": "输出设备",
+              "block_ms": "缓冲", "use_windows_volume": "系统音量",
+              "downmix": "多声道下混", "rdp_takeover": "远程桌面接管"}
     rescan_evt = ipc.create_event(ipc.EV_RESCAN)     # 界面点「重新扫描」用
+    reload_evt = ipc.create_event(ipc.EV_RELOAD)     # 界面换了设备/缓冲，要求立刻重连
     k32 = ctypes.windll.kernel32
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
     k32.WaitForSingleObject.restype = ctypes.c_uint
@@ -225,18 +231,50 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 if err:
                     log("引擎异常：%s" % err)
 
+            # 实际在用的输出设备 / 「所选设备找不到」这类提示，都写进日志：
+            # 用户反馈「换了设备却还是旧的声音」时，第一眼看的就是这两行。
+            out_now = engine.status.get("output")
+            if out_now != last_out:
+                last_out = out_now
+                if out_now and out_now != "-":
+                    log("音频输出设备：%s" % out_now)
+            warn = engine.status.get("device_warning")
+            if warn != last_warn:
+                last_warn = warn
+                if warn:
+                    log("设备提示：%s" % warn)
+
             # 2) 配置热重载：UI 进程改了 config.json，核心必须跟上
+            #    除了盯 mtime，还听界面发来的「立刻重连」事件：核心自己写配置
+            #    的那 0.4 秒里 load() 会跳过脏键，单靠 mtime 会把设备改动吞掉。
+            try:
+                wake = bool(reload_evt and k32.WaitForSingleObject(reload_evt, 0) == 0)
+            except Exception:
+                wake = False
             try:
                 new_mtime = os.path.getmtime(config.path)
             except Exception:
                 new_mtime = mtime
-            if new_mtime != mtime:
+            if wake or new_mtime != mtime:
                 before = tuple(config.get(k) for k in keys)
-                config.load()
+                if new_mtime != mtime:
+                    config.load()
                 after = tuple(config.get(k) for k in keys)
-                mtime = new_mtime
-                if before != after:
-                    log("配置变更（设备/缓冲/音量），重建音频链路")
+                # 自己还有没落盘的改动时 load() 会跳过那些键 —— 那不叫「没变化」，
+                # 只是还没写出去；先不推进 mtime，0.4 秒后再看一次。
+                if not config.is_dirty():
+                    mtime = new_mtime
+                changed = [k for k, a, b in zip(keys, before, after) if a != b]
+                if changed:
+                    bits = []
+                    for k in changed:
+                        i = keys.index(k)
+                        bits.append("%s %r → %r" % (labels.get(k, k),
+                                                    before[i], after[i]))
+                    log("配置变更（%s），重建音频链路" % "、".join(bits))
+                    engine.request_reload()
+                elif wake:
+                    log("界面请求重连音频链路（设备项没有变化）")
                     engine.request_reload()
 
             # 3) 设备列表给 UI 用（UI 进程不再自己初始化音频 COM）
@@ -365,12 +403,22 @@ def main():
             ctl.join(timeout=3.0)       # 等控制线程把音量还回去再退出
         except Exception:
             pass
+        if ctl.is_alive() or muter.pending_restore():
+            # 控制线程卡在 guard.tick()（换默认输出时会话枚举很慢）时跑到这里。
+            # 绝不能在主线程直接调 muter.restore()：那些 COM 会话对象属于控制线程
+            # 的 STA，跨线程只会 RPC_E_WRONG_THREAD —— 每个 SetMasterVolume 都失败，
+            # 记录却被当成「还原过」清掉，被压到 0 的程序就永久没声了。
+            # 换一个线程、重新枚举会话再还原，才是这个线程能用的对象。
+            log("控制线程 3 秒内没退出，改在新线程里重新枚举会话还原音量")
+            try:
+                t = threading.Thread(target=muter.restore, kwargs={"rebind": True},
+                                     name="RestoreOnExit", daemon=True)
+                t.start()
+                t.join(timeout=5.0)
+            except Exception:
+                log("退出时还原音量失败：\n" + traceback.format_exc())
         try:
             guard.stop()
-        except Exception:
-            pass
-        try:
-            muter.restore()             # 兜底：控制线程没跑到收尾时
         except Exception:
             pass
         engine.stop()

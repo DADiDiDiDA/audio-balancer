@@ -26,6 +26,10 @@ EV_UI_SHOW = NS + "AudioBalancer_UIShow_v2"
 EV_UI_QUIT = NS + "AudioBalancer_UIQuit_v2"
 # 界面点「重新扫描」→ 让核心立刻重新枚举一次音频设备（否则最多要等 15 秒）
 EV_RESCAN = NS + "AudioBalancer_Rescan_v2"
+# 界面换了输入/输出设备（或缓冲）→ 让核心立刻重建音频链路。
+# 为什么不只靠 mtime：核心可能正好在自己写配置（脏键期间 load() 会跳过该键），
+# 或两次写的 mtime 落在同一时间片里 —— 那种情况下用户等半天声音还在旧设备上。
+EV_RELOAD = NS + "AudioBalancer_Reload_v2"
 
 ERROR_ALREADY_EXISTS = 183
 ERROR_ACCESS_DENIED = 5

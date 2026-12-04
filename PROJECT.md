@@ -425,3 +425,34 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 实测包络（-12 LUFS 内容，10ms 块）：旧策略第 1 块 0.0 dB、0.5 秒才 -3.8 dB；
   新策略第 1 块 -5.5 dB、0.5 秒 -6.0 dB（稳态），过冲 0.5 dB，人耳不可闻。
 - 回归：新增 `verify_gainstart.py`（7 项，不连设备）；`verify_engine/loudness/limiter/preset/persist` 全绿。
+
+### v1.8.9 补记：换设备、毛玻璃时效、跨进程锁
+
+- **换设备不生效**（用户反馈）：三个可能的吞掉点一起修。
+  1) UI `_apply_device` 原来只 `config.update()` 就返回，靠 0.4 秒自动保存 + 核心 mtime 轮询；
+     现在 `save_now()` 立刻落盘并 `ipc.set_event(EV_RELOAD)`。核心 `control_loop` 新增 `reload_evt`，
+     收到就重连并写日志 —— 不依赖 mtime（核心自己写配置的那 0.4 秒里 `load()` 会跳过脏键）。
+  2) `gui._follow_config()` 原来拿「控件值 vs 配置值」比对，用户刚选、还没写盘时会被 220ms 的
+     轮询改回旧值。改成只在「配置值本身变了」时同步（`_cfg_out_seen` / `_cfg_in_seen`）。
+  3) `engine._pick_output()` 配的设备枚举不到时静默回退到别的设备。现在写 `status["device_warning"]`，
+     UI 弹脚注、核心写日志。逻辑名比较统一 `strip().lower()`。
+- 日志新增「音频输出设备：X」「设备提示：X」，下次再出现「还在用旧设备」可直接定位。
+- **毛玻璃**：`_capture_glass` 加 `all_screens=True`（副屏/负坐标不再黑块）；`_on_root_configure`
+  在位置/尺寸变化后 380ms 重抓（`-alpha 0.01` 让出画面 → 抓 → 恢复 → 只换背景层，不重建页面）。
+  `_draw_glass` 复用同一个背景图元（`_bg_id`），否则每次加图都会盖住整页。
+  `apply_theme` 故意不重抓（窗口可见时抓到的全是自己）。
+- **亚克力口径统一**：`apply_acrylic` 固定 `alpha=1.0`。整窗半透明会让 Tk 把文字一起变灰，
+  模糊由抓屏层负责；`theme.py` 顶部注释改成与实现一致，别再写成「必须半透明」。
+- **配置跨进程锁**：`config._file_lock()` 用 `msvcrt.locking` 锁 `config.json.lock`，包住
+  「读盘 → 合并 → 原子替换」。以前两个进程各持快照，后写的整份覆盖前一个（换好设备又变回去）。
+- **退出还原**：`Muter.restore(rebind=False)` —— `rebind=True` 先重新枚举（退出兜底在新线程调用，
+  跨线程用旧 STA 对象只会 RPC_E_WRONG_THREAD）。还原成功一条才 pop 一条，失败留着下轮再试；
+  `main` 不再在主线程调 `restore()`，改成 `pending_restore()` 判断 + 新线程重试。
+- **静音名单删除后的还原**：`tick()` 里 `_saved` 复活不再要求「还在名单里」（删名单时核心可能没在跑）。
+- **外观**：新增 `ui_theme`（auto/light/dark），关于页分段控件；`_poll_once` 只在 auto 时跟随系统。
+- **对比度**：DARK dim `#6f7887`→`#8a93a1`、on_accent 白→`#0b1020`；LIGHT dim `#98a0ae`→`#6b7382`、
+  sub→`#575f6d`、accent→`#2662ef`。正文/小字全部 ≥4.5:1（脚本断言）。
+- 其他：`theme.system_dark()` 失败时沿用上次值；`_win10_blur` / 事件等待补 `argtypes`（64 位句柄截断）；
+  `_poll` 异常写日志（限频 30s）；`_list_metrics` 缓存键加 DPI。
+- 回归：新增 `verify_device_switch.py`（32 项：并发保存、无名单还原、部分失败保留、找不到设备提示、
+  界面不被轮询改回、外观切换、读注册表失败、配色对比度）；`verify_*` 全绿，按钮 39 项 / 布局两档 0 越界。
