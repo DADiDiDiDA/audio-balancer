@@ -87,8 +87,11 @@ def _watch_status(status_engine, muter, guard, config, cmds):
             muter.controlled = int(st.get("controlled") or 0)
             muter.muted = list(st.get("muted") or [])
             guard._s = dict(st.get("guard") or {})
-        # 核心进程结束 → UI 跟着退（启动宽限期内不看年龄）
-        if time.time() >= grace_until and ipc.status_age() > 6:
+        # 核心进程结束 → UI 跟着退（启动宽限期内不看年龄）。
+        # 15 秒（原来 6 秒）：核心偶尔会有一次很长的设备枚举 / 会话枚举
+        # （换默认输出时实测能到 2-3 秒），6 秒的阈值会把「正忙」误判成「已退出」，
+        # 界面在用户眼前自己关掉。
+        if time.time() >= grace_until and ipc.status_age() > 15:
             cmds.put("quit")
             return
         try:

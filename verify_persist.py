@@ -353,6 +353,55 @@ check("名单程序在后台时仍然只静音它自己", game.SimpleAudioVolume
 check("别的程序依然不受影响", abs(other.SimpleAudioVolume.v - 1.0) < 0.01,
       other.SimpleAudioVolume.v)
 
+print("== 19) 核心的「自动写回」不盖掉界面刚选的设备 ==")
+p = os.path.join(tempfile.mkdtemp(prefix="ab_conflict_"), "config.json")
+core = Config(p)
+ui = Config(p)
+# 核心在 t=0 把自动选中的 A 写回内存（0.4 秒后才落盘）
+core.update({"output_device": "A", "output_device_id": "idA"})
+# 用户在 t=0.2 选了 B 并已经落盘
+ui.update({"output_device": "B", "output_device_id": ""}, force=True)
+ui.save_now()
+check("界面先写盘：磁盘是 B", disk(p)["output_device"] == "B", disk(p)["output_device"])
+core.save_now()
+check("核心落盘后磁盘仍是 B", disk(p)["output_device"] == "B", disk(p)["output_device"])
+check("核心内存也认了磁盘上的 B", core.get("output_device") == "B",
+      core.get("output_device"))
+check("核心没把 id 写回去覆盖界面的清空", disk(p)["output_device_id"] == "",
+      disk(p)["output_device_id"])
+
+print("== 20) 用户当面改的（force）一定压过磁盘上的自动值 ==")
+p2 = os.path.join(tempfile.mkdtemp(prefix="ab_force_"), "config.json")
+stale = Config(p2)
+auto = Config(p2)
+# 核心刚把输出设备自动改成 C 并落盘，界面内存里还是 A
+auto.set("output_device", "C")
+auto.save_now()
+check("磁盘先被核心改成 C", disk(p2)["output_device"] == "C", disk(p2)["output_device"])
+stale.set("output_device", "B", force=True)      # 用户在界面上选了 B
+stale.save_now()
+check("用户的 B 没被 C 覆盖", disk(p2)["output_device"] == "B", disk(p2)["output_device"])
+nt = Config(p2)
+nt.load()
+check("新进程重读也是 B", nt.get("output_device") == "B", nt.get("output_device"))
+
+print("== 21) window_size 被写坏时不许拖垮界面 ==")
+from config import window_size_ok  # noqa: E402
+p3 = os.path.join(tempfile.mkdtemp(prefix="ab_geom_"), "config.json")
+with open(p3, "w", encoding="utf-8") as f:
+    json.dump({"window_size": "abc"}, f)
+c3 = Config(path=p3)
+check("非法尺寸退回默认", c3.get("window_size") == "940x790", c3.get("window_size"))
+check("并且记下了提示", bool(c3.load_error), c3.load_error)
+with open(p3, "w", encoding="utf-8") as f:
+    json.dump({"window_size": "1200x900"}, f)
+c4 = Config(path=p3)
+check("合法尺寸保留", c4.get("window_size") == "1200x900", c4.get("window_size"))
+for bad in ("", "940", "x790", "940x", "10x10", "940x790x2", None):
+    check("window_size_ok(%r) = False" % (bad,), not window_size_ok(bad))
+for good in ("940x790", "900x760", "1600X1000", " 1280 x 800 "):
+    check("window_size_ok(%r) = True" % (good,), window_size_ok(good))
+
 M.foreground_info = lambda: ("other.exe", 424242)
 
 print()

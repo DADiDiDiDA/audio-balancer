@@ -481,3 +481,52 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 设备页右下角新增「实际输出：X（RAW / 共享模式）」，配置与实际不一致时不用靠听。
 - 回归：`verify_device_switch.py` 扩到 40 项（含空配置端点、回环名字容错、配置损坏备份、
   静音记录立即落盘）。
+
+### v1.8.11 补记：按审查清单逐条修（设备/重连/静音接缝/配置竞态）
+
+一、**设备匹配加端点 ID**（`engine.match_device`）
+
+- 顺序：名字完全一致 → `output_device_id` / `input_device_id` → 名字子串。
+  名字优先是因为界面只给得出名字（设备列表来自状态文件），用户选的是名字；
+  ID 只做兜底（蓝牙重连后变成「XXX (2)」、系统里改过名）。
+- 靠 ID 认出来时（`_out_how == "id"`），`_remember_devices()` 顺手把配置里的旧名字改对，
+  否则界面一直显示那个已经不存在的名字。
+- 界面换设备会把对应的 `*_device_id` 清空、由核心在真正选中后写回：留着旧 ID 的话，
+  新名字万一还没枚举出来，引擎会顺着旧 ID 退回上一台设备（又变成「换了却还在旧设备」）。
+- `device_guard` 切默认输出时同样写 `output_device_id=""`。
+- 已知限制：两块同名设备在下拉框里长得一样，只能选到第一个（要解决得把 ID 一起传给界面）。
+
+二、**「自动写回」不再盖掉用户的设备选择**（`Config._dirty_base`）
+
+- 每个脏键记下「变脏之前的值」。落盘时若磁盘上的值≠基线，说明别的进程在这之后改过，
+  以磁盘为准、不覆盖；被丢弃的键把内存也改成磁盘值（否则下一轮轮询又写回去）。
+- `set(force=True)` / `update(force=True)` 给「用户当面点的」用（`_apply_device`）：
+  无条件覆盖。否则用户刚选 B、核心 0.2 秒前刚写 C，B 会被判成过期而丢掉。
+- 名字与 ID 成对处理：名字被判成冲突时 ID 也以磁盘为准，避免「名字是 B、ID 还是 A」错配。
+
+三、**每场会话一个停止信号**（`Engine._session`）
+
+- 以前全生命周期共用一个 `_stop`，重连时 `clear()` 会让上一场没退干净的采集/播放线程复活，
+  它们手里的 `_Out` 还是旧设备 → 新旧设备同时出声。现在 `_session()` 新建 `Event`，
+  闭包捕获它，旧线程持有的永远是「已停止」的那个。
+- 监督线程另用 `_wake`（`stop()` 置位）来打断 0.5~10 秒的退避等待，不再碰会话信号。
+
+四、**静音恢复的接缝**（`engine` 播放循环）
+
+- 离开静音快路径时 `guard.reset()`：块边界平滑器记着静音前那一块的尾部电平，
+  不复位就会从那个早已消失的电平淡入 —— 听感是恢复瞬间「噗」一下。进入快路径也复位。
+
+五、**其他**
+
+- 设备列表轮询 15s → 4s（热插拔切回更快）。
+- UI 判活 6s → 15s（核心枚举设备忙 2-3 秒时界面不会自己关掉）。
+- `AudioUtilities.GetAllDevices(data_flow=EDataFlow.eRender)`：`_healthy_names`、`_release_target`、
+  `_fallback_virtual` 都只看渲染端点，避免把「CABLE Output」（采集端）当默认输出。
+- `window_size` 校验（`config.window_size_ok`）：非法值退回 940x790，`load()` 记提示，
+  `gui` 建窗时再校验一次（TclError 会让界面完全起不来）。
+- 删掉 `dsp.Biquad` / `dsp.VoiceEnhancer`（269 行死代码）：本程序是响度均衡，不是多段频率 EQ。
+- 文案对齐实现：直通仍受「处理前降低 / 系统音量」影响；「范围内不动」改为「不再调增益」；
+  关于页不再写「让其它程序让路」（该功能已删）。
+- 回归：`verify_persist` 65 项（新增基线冲突 ×4、force 覆盖 ×3、window_size ×15）、
+  `verify_device_switch` 51 项（新增设备匹配 ×11、停止信号 ×2），
+  `verify_gainstart/engine/limiter/loudness/rdp/preset` 全绿，按钮 39 项、布局两档 0 越界。

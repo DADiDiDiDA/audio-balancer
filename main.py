@@ -287,7 +287,10 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
             now = time.time()
             if rescan_evt and k32.WaitForSingleObject(rescan_evt, 0) == 0:
                 last_devices = 0.0           # 界面要求立刻重扫
-            if now - last_devices > 15.0:
+            if now - last_devices > 4.0:
+                # 4 秒（原来 15 秒）：蓝牙耳机重连、耳机插回、扩展坞接上之后，
+                # 用户等 15 秒才听到声音是不能接受的。一次枚举 ~20-40ms，
+                # 4 秒一次约占单核 1%，比 15 秒的迟钝值这个代价。
                 last_devices = now
                 ins, outs = engine.list_devices()      # 一次枚举，别枚举两遍
                 if ins != devices["inputs"] or outs != devices["outputs"]:
@@ -320,7 +323,7 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                     "guard": guard.status() if guard else {},
                 })
                 # 内容没变就别写盘：静音时每秒 5 次「建临时文件 + 原子替换」纯属
-                # 折腾磁盘。最长 1 秒兜底写一次，界面判活（>6s 认为核心没了）依旧安全。
+                # 折腾磁盘。最长 1 秒兜底写一次，界面判活（>15s 认为核心没了）依旧安全。
                 if st != last_payload or now - last_write >= 1.0:
                     last_payload = dict(st)
                     last_write = now

@@ -7,6 +7,7 @@ import contextlib
 import copy
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -25,6 +26,8 @@ try:
     import fcntl as _fcntl
 except Exception:
     _fcntl = None
+
+_MISSING = object()      # 区分「键不存在」和「键的值是 None」
 
 DEFAULTS = {
     # 均衡
@@ -78,6 +81,12 @@ DEFAULTS = {
     # 设备
     "input_device": "",
     "output_device": "",
+    # 设备端点 ID（WASAPI endpoint id）。名字只是给人看的：蓝牙耳机重连后
+    # Windows 常常把名字改成「XXX (2)」，用户也可能在系统里改名 —— 只按名字
+    # 匹配就会「明明设备在，却提示找不到」。ID 由核心进程在真正选中设备后
+    # 写回，界面换了设备会先把它清空（名字优先，ID 只做兜底）。
+    "input_device_id": "",
+    "output_device_id": "",
     # 自动接管：Windows 里换默认输出设备时，把它当作新的输出设备，
     # 再把系统默认改回虚拟声卡
     "auto_follow_default": True,
@@ -117,6 +126,24 @@ DEFAULTS = {
     "ui_theme": "auto",
     "window_size": "940x790",
 }
+
+
+_SIZE_RE = re.compile(r"^\s*(\d{2,5})\s*[xX×*]\s*(\d{2,5})\s*$")
+
+
+def window_size_ok(value):
+    """window_size 是否是一个能直接交给 Tk 的几何串。
+
+    为什么单独校验：`root.geometry(config.get("window_size"))` 拿到 "abc" /
+    "940" / "" 会抛 TclError —— 而它发生在 __init__ 里，整个界面直接起不来，
+    用户看到的是「双击没反应」。配置文件是纯文本，被脚本/同步软件改坏很正常，
+    所以这里必须挡住，退回默认尺寸而不是崩掉。
+    """
+    m = _SIZE_RE.match(str(value or ""))
+    if not m:
+        return False
+    w, h = int(m.group(1)), int(m.group(2))
+    return 600 <= w <= 6000 and 500 <= h <= 4000
 
 
 def _coerce(default, value):
@@ -204,6 +231,15 @@ class Config:
         self._timer = None
         self._dirty = False
         self._dirty_keys = set()      # 这次没落盘的键：保存时只把这些合并进磁盘
+        # 每个脏键「变脏之前」的值。只合并自己改过的键还不够：
+        # 核心进程在 t=0 把 output_device 写回自动选中的 A（0.4 秒后才落盘），
+        # 用户在 t=0.2 在界面里选了 B 并已写盘 —— t=0.4 核心落盘时，
+        # 它的脏键 output_device 还是 A，于是把用户刚选的 B 盖掉。
+        # 落盘时拿「基线」和磁盘比：磁盘上的值已经不等于基线，说明别的进程
+        # 在这之后改过，此时以磁盘为准，绝不覆盖。
+        self._dirty_base = {}
+        # 用户当面改的键：落盘时无条件覆盖磁盘（见 set(force=True)）
+        self._forced = set()
         self._delay = float(autosave_delay)
         self.load()
 
@@ -230,6 +266,10 @@ class Config:
                         if v is None:
                             # 类型不对就保留默认值，并记下来让界面提示
                             self.load_error = "配置项 %s 的类型不对，已改用默认值" % k
+                            continue
+                        if k == "window_size" and not window_size_ok(v):
+                            self.load_error = ("配置项 window_size 不是合法尺寸（%r），"
+                                               "已改用默认值" % v)
                             continue
                         if self._data.get(k) != v:
                             self._data[k] = v
@@ -265,6 +305,8 @@ class Config:
         with self._lock:
             data = copy.deepcopy(self._data)
             keys = set(self._dirty_keys)
+            base = dict(self._dirty_base)
+            forced = set(self._forced)
             ver = self._version
         exists = os.path.exists(self.path)
         # 没有改动就不用写盘：核心进程退出时曾用自己启动时读到的旧快照整份写回，
@@ -272,6 +314,7 @@ class Config:
         # 「运行中调好的，重启后又变了」。没脏键一律不写。
         if exists and not keys:
             return True
+        conflicts = set()       # 磁盘上已被别的进程改过、这次不覆盖的键
         # 跨进程锁包住「读盘 → 合并 → 替换」整个过程：两个进程同时保存时，
         # 谁先读到旧文件、谁后替换，决定了另一边会不会被覆盖。
         with _file_lock(self.path + ".lock"):
@@ -283,9 +326,28 @@ class Config:
                     with open(self.path, "r", encoding="utf-8-sig") as f:
                         disk = json.load(f)
                     if isinstance(disk, dict):
+                        before = dict(disk)      # 合并之前磁盘上的原样
                         for k in keys:
-                            if k in data:
-                                disk[k] = data[k]
+                            if k not in data:
+                                continue
+                            if (k in base and k in disk and disk[k] != base[k]
+                                    and k not in forced):
+                                # 别人在这之后写过这个键：以磁盘（更新的意图）为准
+                                conflicts.add(k)
+                                data[k] = disk[k]
+                                continue
+                            disk[k] = data[k]
+                        # 名字和端点 ID 是一对：名字被判成「别人改过」时，
+                        # ID 也必须跟着以磁盘为准。否则会出现「名字是 B、
+                        # ID 还是 A」的错配 —— 下次 B 一时枚举不到，就会顺着
+                        # ID 兜底跳回 A，用户看到的是「设备自己跳回去了」。
+                        for nk, ik in (("output_device", "output_device_id"),
+                                       ("input_device", "input_device_id")):
+                            if (nk in conflicts and ik in keys
+                                    and ik not in forced):
+                                conflicts.add(ik)
+                                if ik in before:
+                                    disk[ik] = before[ik]
                         # 旧版本写过、这一版已经删掉的键（如 mute_others_in_game）
                         # 不要再写回磁盘，否则它会一直躺在配置里被误以为还生效
                         data = {k: v for k, v in disk.items() if k in DEFAULTS}
@@ -300,8 +362,18 @@ class Config:
                 os.replace(tmp, self.path)
                 tmp = None
                 with self._lock:
+                    # 冲突键：内存也改成磁盘上的值，否则下一次轮询又把它写回去，
+                    # 用户就会看到设备「自己跳回来」。
+                    for k in conflicts:
+                        if self._dirty_base.get(k, _MISSING) == base.get(k, _MISSING):
+                            if k in data and self._data.get(k) != data[k]:
+                                self._data[k] = data[k]
+                            self._dirty_keys.discard(k)
+                            self._dirty_base.pop(k, None)
                     if self._version == ver:
                         self._dirty_keys.clear()
+                        self._dirty_base.clear()
+                        self._forced.clear()
                 self.save_error = None
                 self.saved_at = time.time()
                 return True
@@ -319,16 +391,32 @@ class Config:
         with self._lock:
             return self._data.get(key, DEFAULTS.get(key, default))
 
-    def set(self, key, value):
-        """改一项：内存立即生效，磁盘写入合并到 0.4 秒后。"""
+    def set(self, key, value, force=False):
+        """改一项：内存立即生效，磁盘写入合并到 0.4 秒后。
+
+        force=True：这是用户当面点的（换设备、按"应用并重连"），落盘时
+        无条件覆盖磁盘上的值。不加这个的话，用户刚选好 B，恰好碰上核心
+        进程 0.2 秒前把自动选中的 C 写进磁盘 —— 基线比对会判定"磁盘更新"，
+        把用户的选择丢掉，表现又是"选了新设备却还在用旧的"。
+        """
         with self._lock:
+            if key not in self._dirty_base:
+                # 记下「改之前」的值：落盘时用它判断磁盘是不是被别人抢先改了
+                self._dirty_base[key] = self._data.get(key)
+            if force:
+                self._forced.add(key)
             self._data[key] = value
             self._dirty_keys.add(key)
             self._version += 1
         self._touch()
 
-    def update(self, patch):
+    def update(self, patch, force=False):
         with self._lock:
+            for k in patch:
+                if k not in self._dirty_base:
+                    self._dirty_base[k] = self._data.get(k)
+                if force:
+                    self._forced.add(k)
             self._data.update(patch)
             self._dirty_keys.update(patch)
             self._version += 1

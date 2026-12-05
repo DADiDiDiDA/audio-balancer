@@ -380,6 +380,45 @@ for pal_name, pal in (("深色", theme.DARK), ("浅色", theme.LIGHT)):
         check("%s %s/%s 对比度 %.2f ≥ %.1f" % (pal_name, fg_key, bg_key, r, lo),
               r >= lo, "%.2f" % r)
 
+print("== 14) 设备匹配：名字优先、端点 ID 兜底 ==")
+import engine as _eng  # noqa: E402
+
+
+class _Dev:
+    def __init__(self, name, did):
+        self.name = name
+        self.id = did
+
+
+_devs = [_Dev("耳机 (Realtek)", "idA"), _Dev("扬声器 (Realtek)", "idB")]
+d, how = _eng.match_device(_devs, "扬声器 (Realtek)", "idA")
+check("同名优先：选扬声器就是扬声器（不被旧 ID 拉回头）", d.name == "扬声器 (Realtek)", d.name)
+check("命中方式是名字", how == "name", how)
+d, how = _eng.match_device(_devs, "耳机 (2)", "idA")
+check("名字变了（蓝牙重连多一个 (2)）按 ID 认出来", d.name == "耳机 (Realtek)", d.name)
+check("命中方式是 ID", how == "id", how)
+d, how = _eng.match_device(_devs, "扬声", "")
+check("半截名字也能命中（旧配置兼容）", d.name == "扬声器 (Realtek)", d.name)
+d, how = _eng.match_device(_devs, "蓝牙耳机", "idZ")
+check("彻底找不到时返回空（交给上层提示 + 回退）", d is None, d)
+check("找不到时命中方式为空", how == "", how)
+dupes = [_Dev("USB 声卡", "id1"), _Dev("USB 声卡", "id2")]
+d, how = _eng.match_device(dupes, "USB 声卡", "id2")
+check("同名端点按名字命中第一个（界面只给得出名字）", d.id == "id1", d.id)
+d, how = _eng.match_device(dupes, "USB 声卡 (2)", "id2")
+check("名字不存在时同名端点能按 ID 精确命中", d.id == "id2", d.id)
+
+print("== 15) 每场会话一个独立的停止信号（旧线程不会复活）==")
+_cfg = new_cfg("sess.json")
+_e = _eng.Engine(_cfg)
+_ev1, _ev2 = _e._stop, threading.Event()
+check("初始就有一个停止信号", isinstance(_ev1, threading.Event))
+_e._stop = _ev2
+_e.request_reload()
+check("request_reload 只停当前这一场", _ev2.is_set() and not _ev1.is_set(),
+      (_ev1.is_set(), _ev2.is_set()))
+_e._run = False
+
 root.destroy()
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))

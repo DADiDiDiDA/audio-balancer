@@ -21,10 +21,11 @@ import ipc
 import procdesc
 import theme
 import ui_kit
+from config import window_size_ok
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.8.10"
+VERSION = "1.8.11"
 
 SIDE_W = 192
 
@@ -163,7 +164,12 @@ class AppWindow:
         self._poll_err_at = 0.0
 
         root.title(APP_TITLE)
-        root.geometry(config.get("window_size", "940x760"))
+        # window_size 是纯文本配置，被改坏时（"abc" / "940" / ""）直接交给 Tk
+        # 会抛 TclError，界面根本起不来。校验不过就用默认尺寸。
+        geom = config.get("window_size", "940x790")
+        if not window_size_ok(geom):
+            geom = "940x790"
+        root.geometry(geom)
         root.minsize(900, 760)
         root.configure(bg=self.pal["bg"])
         theme.apply_acrylic(root, self.dark, alpha=1.0)
@@ -701,7 +707,7 @@ class AppWindow:
                "关掉后不做任何电平调整，只按音量/直通处理；自动静音不受影响。")
         p.toggle(x + w - 24 - 46, by + 46, lambda: bool(cfg.get("enabled", True)),
                  self._on_enabled)
-        desc = ("自动电平：低于范围就提上来、高于范围就压下去，落在范围内不动，"
+        desc = ("自动电平：低于范围就提上来、高于范围就压下去，落在目标附近就不再调增益，"
                 "让声音一直待在目标附近（最多提升 +%.0fdB）。"
                 % float(cfg.get("max_boost_db", 12))
                 if auto else
@@ -742,7 +748,8 @@ class AppWindow:
                 float(cfg.get("pre_gain_db", 0)), -24, 0, 1,
                 self._on_pre, fmt=lambda v: "%+.0f dB" % v,
                 tip="整体先降这么多再处理：等于把音量基准放低，同时给限幅器留更多余量。")
-        p.text(x + 22, ly + 150, "直通：不做响度处理，原样送到耳机（保留 0 dBFS 过载保护）",
+        p.text(x + 22, ly + 150,
+               "直通：不做响度均衡，原样送到耳机（处理前降低与系统音量仍然生效，保留 0 dBTP 过载保护）",
                9, pal["sub"])
         p.toggle(x + w - 24 - 46, ly + 142,
                  lambda: bool(cfg.get("passthrough", False)), self._on_passthrough)
@@ -1043,7 +1050,8 @@ class AppWindow:
                width=w - 48, anchor="nw")
         p.text(x + 24, cy + 134, "自动静音", 10, pal["accent"], bold=True)
         p.text(x + 24, cy + 154,
-               "名单里的程序挂机（在后台）时静音它自己；可选地在它前台时让其它程序让路。",
+               "名单里的程序在后台（最小化 / 挂机）时静音它自己，回到前台立刻恢复；"
+               "可选地在前台时丢弃你手动调过的音量、统一成固定值。",
                9, pal["sub"], width=w - 48, anchor="nw")
         p.divider(x + 24, cy + 202, w - 48)
         p.text(x + 24, cy + 216,
@@ -1511,7 +1519,7 @@ class AppWindow:
     def _on_rdp(self, v):
         self._set("rdp_takeover", bool(v))
         self._set_foot("远程桌面中也会接管声音" if v else
-                       "远程桌面中不再接管声音（声音原样直通）",
+                       "远程桌面中不再接管声音（声音原样走对面设备）",
                        self.pal["sub"], hold=3.0)
 
     def _on_winvol(self, v):
@@ -1878,10 +1886,15 @@ class AppWindow:
             # 选的是同一个设备：没必要白白断一次声音
             self._set_foot("设备没有变化", self.pal["sub"], hold=2.0)
             return
-        self.config.update({
-            "input_device": new_in,
-            "output_device": new_out,
-        })
+        patch = {"input_device": new_in, "output_device": new_out}
+        # 用户换了设备就把端点 ID 清空：ID 只由核心进程在「真的选中」之后
+        # 写回。留着旧 ID 的话，新名字万一枚举不到（刚插上还没枚举出来），
+        # 引擎会顺着旧 ID 退回上一台设备 —— 又变成「换了却还在旧设备」。
+        if new_in != old_in:
+            patch["input_device_id"] = ""
+        if new_out != old_out:
+            patch["output_device_id"] = ""
+        self.config.update(patch, force=True)
         ok = self._reload_engine()
         self._cfg_in_seen, self._cfg_out_seen = new_in, new_out
         self._mark_change()

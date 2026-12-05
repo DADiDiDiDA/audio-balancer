@@ -237,7 +237,10 @@ class DeviceGuard:
         # 1) 先把这个真实设备设为新的输出设备（引擎会重连到它）
         old_out = (self.config.get("output_device") or "")
         if old_out.strip().lower() != name.strip().lower():
-            self.config.set("output_device", name)
+            # 名字和端点 ID 一起写：ID 留空 = 「这个新名字由引擎重新确认」。
+            # 只写名字不清 ID 的话，引擎会先按名字匹配（对的），但一旦名字
+            # 暂时枚举不到就会退回旧 ID —— 也就是用户刚换掉的旧设备。
+            self.config.update({"output_device": name, "output_device_id": ""})
             self.log("默认输出被切换为「%s」，已作为新的输出设备" % name)
             self._notify("输出设备已切换为「%s」" % name)
         self.engine.request_reload()
@@ -280,11 +283,22 @@ class DeviceGuard:
         else:
             self.error = "远程桌面：交还系统默认输出失败（可手动改回）"
 
+    def _render_devices(self):
+        """枚举**渲染方向**的端点（不含麦克风等采集端点）。
+
+        为什么要显式指定 data_flow：GetAllDevices 默认返回 eAll，采集端点也在里面。
+        把采集端点当成「可交还的输出」交给 IPolicyConfig.SetDefaultEndpoint 会失败，
+        而 `_fallback_virtual` 更糟 —— 它会挑中虚拟声卡的「CABLE Output」
+        （那是采集端），把系统默认输出指到一个根本不能播的端点上。
+        """
+        from pycaw.constants import EDataFlow
+        return AudioUtilities.GetAllDevices(data_flow=EDataFlow.eRender.value)
+
     def _release_target(self):
         """挑一个「交还」用的真实输出设备：优先接管前的那个，其次远程音频。"""
         cands = []
         try:
-            for d in AudioUtilities.GetAllDevices():
+            for d in self._render_devices():
                 nm = d.FriendlyName or ""
                 try:
                     state = int(getattr(d.state, "value", d.state))
@@ -314,15 +328,16 @@ class DeviceGuard:
 
     def _fallback_virtual(self):
         """没见过虚拟默认设备时（例如程序启动时默认已是耳机），
-        从设备列表里找一个虚拟的「输入」端点。"""
+        从**渲染**设备里找一个虚拟端点（CABLE 的「CABLE Input」就是渲染端）。"""
         want = (self.config.get("input_device") or "").strip().lower()
         try:
-            devices = AudioUtilities.GetAllDevices()
+            devices = self._render_devices()
         except Exception:
             return None
         cands = []
         for d in devices:
             nm = d.FriendlyName or ""
+            # 采集端一律跳过：「CABLE Output」是采集端，设成默认输出等于没声音
             if not is_virtual_name(nm) or "output" in nm.lower():
                 continue
             if want and want in nm.lower():

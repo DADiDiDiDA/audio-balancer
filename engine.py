@@ -388,12 +388,55 @@ class _Out:
         return False
 
 
+def match_device(devices, name, dev_id="", allow_partial=True):
+    """在设备列表里找「用户选的那个」，返回 (设备, 命中方式)；找不到给 (None, "")。
+
+    匹配顺序有意义：
+      1. 名字完全一致 —— 用户在界面上选的就是名字，名字是当下的意图；
+      2. 端点 ID —— 蓝牙重连/系统改名后名字会变成「XXX (2)」，只有 ID 还认得出；
+      3. 名字子串 —— 兼容旧配置里存了半截名字的情况。
+
+    为什么不能只按名字：同名端点（两块一样的 USB 声卡、同一个驱动的两个输出）
+    会命中列表里的第一个，用户选的是「第二个」却听到第一个的声音。
+    为什么不能只按 ID：界面只拿得到名字（设备列表来自状态文件），
+    用户在界面换设备时 ID 还是旧的，只按 ID 匹配会一直用回旧设备。
+    """
+    want = (name or "").strip()
+    wid = (dev_id or "").strip()
+    if want:
+        low = want.lower()
+        for d in devices:
+            if (getattr(d, "name", "") or "").strip().lower() == low:
+                return d, "name"
+    if wid:
+        for d in devices:
+            if (getattr(d, "id", "") or "").strip() == wid:
+                return d, "id"
+    if want and allow_partial:
+        low = want.lower()
+        for d in devices:
+            if low in (getattr(d, "name", "") or "").lower():
+                return d, "part"
+    return None, ""
+
+
 class Engine:
     def __init__(self, config, on_status=None):
         self.config = config
         self.on_status = on_status
         self._run = False
+        # 本次会话是靠「名字 / 端点 ID / 名字子串」哪种方式认出来的（见 match_device）
+        self._in_how = ""
+        self._out_how = ""
+        # _stop 是「当前会话」的停止信号，每次 _session() 都换一个新的。
+        # 以前全生命周期共用一个 Event：重连时 _session 开头 clear() 一下，
+        # 上一次会话里没能在 1.5 秒内退出的采集/播放线程立刻「复活」——
+        # 它们手里还握着旧设备的 _Out，于是新设备在放，旧设备也在放
+        # （用户听到的就是「换了输出设备却还是从旧设备出声」）。
         self._stop = threading.Event()
+        # 监督循环自己的等待信号：stop() 要能立刻打断 0.5~10 秒的退避等待，
+        # 又不能去碰会话的 _stop（那会让新会话刚起来就被停掉）。
+        self._wake = threading.Event()
         self._thread = None
         self._q = None
         # 诊断用：设置为 callable(x, y) 可拿到「采集到的输入」与「即将送出的输出」
@@ -428,7 +471,9 @@ class Engine:
         return self.list_devices()[0]
 
     def _pick_input(self, cfg):
+        self._in_how = ""        # 每次重新判定：走到兜底分支时不能留着上次的命中方式
         want = (cfg.get("input_device") or "").strip()
+        want_id = (cfg.get("input_device_id") or "").strip()
         speakers = sc.all_speakers()
         if not want:
             # 没配过（新装 / 清过配置）：优先用「系统当前默认输出」这个端点。
@@ -445,14 +490,10 @@ class Engine:
                 for s in speakers:
                     if (s.name or "").strip().lower() == low:
                         return s
-        if want:
-            low = want.lower()
-            for s in speakers:
-                if (s.name or "").strip().lower() == low:
-                    return s
-            for s in speakers:
-                if low in (s.name or "").lower():
-                    return s
+        dev, how = match_device(speakers, want, want_id)
+        if dev is not None:
+            self._in_how = how
+            return dev
         for pref in ("cable input", "cable in"):
             for s in speakers:
                 if pref in (s.name or "").lower():
@@ -464,11 +505,17 @@ class Engine:
                            "或到「设备」页手动选择监听输入。")
 
     def _healthy_names(self):
-        """当前可用（未静音、音量不为 0）的端点名，用于自动挑输出设备。"""
+        """当前可用（未静音、音量不为 0）的**渲染**端点名，用于自动挑输出设备。
+
+        必须按 data_flow=eRender 过滤：GetAllDevices 默认把麦克风等采集端点
+        一起返回，同名的采集端点（例如某些虚拟声卡的 in/out 同名）会被当成
+        「健康的输出」，于是自动挑输出时挑到一个根本不能播的端点上。
+        """
         names = set()
         try:
             from pycaw.pycaw import AudioUtilities
-            for d in AudioUtilities.GetAllDevices():
+            from pycaw.constants import EDataFlow
+            for d in AudioUtilities.GetAllDevices(data_flow=EDataFlow.eRender.value):
                 try:
                     if int(getattr(d.state, "value", d.state)) != 1:
                         continue
@@ -482,18 +529,16 @@ class Engine:
         return names
 
     def _pick_output(self, cfg):
+        self._out_how = ""       # 每次重新判定：走到兜底分支时不能留着上次的命中方式
         want = (cfg.get("output_device") or "").strip()
+        want_id = (cfg.get("output_device_id") or "").strip()
         speakers = sc.all_speakers()
         if want:
-            low = want.lower()
-            for s in speakers:
-                if (s.name or "").strip().lower() == low:
-                    self.status.pop("device_warning", None)
-                    return s
-            for s in speakers:
-                if low in (s.name or "").lower():
-                    self.status.pop("device_warning", None)
-                    return s
+            dev, how = match_device(speakers, want, want_id)
+            if dev is not None:
+                self._out_how = how
+                self.status.pop("device_warning", None)
+                return dev
             # 配的设备现在枚举不到（拔掉了 / 改名了 / 被禁用）：绝不能默默换一个 ——
             # 用户看到的就是「选了新设备，声音还在旧的上面」，而日志里什么都没有。
             self.status["device_warning"] = (
@@ -517,7 +562,7 @@ class Engine:
     def start(self):
         if self.is_running():
             return
-        self._stop.clear()
+        self._wake.clear()
         self._run = True
         self._thread = threading.Thread(target=self._supervise, name="Engine", daemon=True)
         self._thread.start()
@@ -525,6 +570,7 @@ class Engine:
     def stop(self):
         self._run = False
         self._stop.set()
+        self._wake.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
         self._thread = None
@@ -570,8 +616,8 @@ class Engine:
             if self._rdp_blocked():
                 self._set_pause("rdp")
                 # 0.5 秒看一次配置/会话状态：用户在界面上打开接管就立刻恢复
-                if self._stop.wait(0.5):
-                    self._stop.clear()
+                self._wake.wait(0.5)
+                self._wake.clear()
                 continue
             self._set_pause(None)
             started = time.time()
@@ -584,7 +630,8 @@ class Engine:
                 # 正常结束（reload）直接重连；如果刚连上就断，稍等一下再试，
                 # 避免设备插拔时打成紧密重连循环
                 if time.time() - started < 1.0:
-                    self._stop.wait(0.5)
+                    self._wake.wait(0.5)
+                    self._wake.clear()
                 continue
             except Exception as exc:
                 if not self._run:
@@ -592,7 +639,8 @@ class Engine:
                 self._publish(running=False,
                               error="音频链路中断：%s（%.0f 秒后重连）"
                               % (str(exc).splitlines()[0][:70], backoff))
-                self._stop.wait(backoff)
+                self._wake.wait(backoff)
+                self._wake.clear()
                 backoff = min(backoff * 2, 10.0)
 
     # ---------- 一次会话 ----------
@@ -605,23 +653,52 @@ class Engine:
             return float(default)
         return float(min(max(v, lo), hi))
 
+    def _remember_devices(self, cfg, in_dev, out_dev):
+        """把这次真正选中的设备（名字 + 端点 ID）写回配置。
+
+        只在值真的变了时写：每次重连都写一遍会让配置一直处于脏状态，
+        反而给「两个进程互相覆盖」制造机会。
+        """
+        patch = {}
+        if not (cfg.get("input_device") or "").strip() and in_dev.name:
+            patch["input_device"] = in_dev.name
+        if not (cfg.get("output_device") or "").strip() and out_dev.name:
+            patch["output_device"] = out_dev.name
+        # 靠 ID 认出来的（设备被改名 / 蓝牙重连后多了个「(2)」）：顺手把名字也更新，
+        # 否则界面上永远显示那个已经不存在的旧名字
+        if (self._out_how == "id" and out_dev.name
+                and (cfg.get("output_device") or "").strip() != out_dev.name):
+            patch["output_device"] = out_dev.name
+        if (self._in_how == "id" and in_dev.name
+                and (cfg.get("input_device") or "").strip() != in_dev.name):
+            patch["input_device"] = in_dev.name
+        iid = (getattr(in_dev, "id", "") or "").strip()
+        oid = (getattr(out_dev, "id", "") or "").strip()
+        if iid and (cfg.get("input_device_id") or "").strip() != iid:
+            patch["input_device_id"] = iid
+        if oid and (cfg.get("output_device_id") or "").strip() != oid:
+            patch["output_device_id"] = oid
+        if not patch:
+            return
+        try:
+            self.config.update(patch)
+        except Exception:
+            pass
+
     def _session(self):
-        # 关键：上一次 request_reload() 会把 _stop 置位，新会话必须清掉它，
-        # 否则新起的采集/播放线程一进循环就退出 —— 表现就是「切换设备后没声音」。
-        self._stop.clear()
+        # 每次会话都新建一个停止信号，并把它挂到 self._stop 上（request_reload
+        # 停的是「当前这一场」）。上一场里还没退干净的线程持有的是旧对象，
+        # 它们看到的信号永远是「已停止」，不会再复活去抢旧设备。
+        ev = threading.Event()
+        self._stop = ev
         cfg = self.config.snapshot()
         in_dev = self._pick_input(cfg)
         out_dev = self._pick_output(cfg)
         # 没配过设备时把这次真正选中的写回配置：否则界面上两个下拉框是空的，
         # 用户看不出到底在用哪个设备；而且每次重连都可能因为「哪些设备健康」
         # 的顺序变化而换到另一个 —— 听感上就是「声音自己换了个口」。
-        try:
-            if not (cfg.get("input_device") or "").strip():
-                self.config.set("input_device", in_dev.name)
-            if not (cfg.get("output_device") or "").strip():
-                self.config.set("output_device", out_dev.name)
-        except Exception:
-            pass
+        # 顺便把端点 ID 也记上：名字会变（蓝牙重连后多一个「(2)」），ID 不会。
+        self._remember_devices(cfg, in_dev, out_dev)
         mic = find_loopback(in_dev)
         if mic is None:
             raise RuntimeError("监听输入「%s」不支持回环采集。" % in_dev.name)
@@ -688,7 +765,7 @@ class Engine:
             last_sess_check = 0.0
             sess_active = True
             try:
-                while self._run and not self._stop.is_set():
+                while self._run and not ev.is_set():
                     if rec is None:
                         # 端点空闲时打开回环会永远采到静音（soundcard 的坑），
                         # 等有活动会话再开；每 0.5 秒查一次会话状态
@@ -698,7 +775,7 @@ class Engine:
                             sess_active = endpoint_has_active_session(sess_dev)
                         if not sess_active:
                             self._publish(waiting=True)
-                            self._stop.wait(0.15)
+                            ev.wait(0.15)
                             continue
                         want_ch = 8 if cfg.get("downmix", True) else CHANNELS
                         rec = open_recorder(mic, SR, want_ch, blk)
@@ -758,7 +835,7 @@ class Engine:
             except Exception:
                 self._thread_error = traceback.format_exc()
                 self._last_trace = self._thread_error
-                self._stop.set()
+                ev.set()
             finally:
                 if rec is not None:
                     try:
@@ -795,7 +872,7 @@ class Engine:
             try:
                 with _Out(out_dev, buffer_ms=deadband_ms) as pl:
                     self._publish(out_mode=pl.mode)
-                    while self._run and not self._stop.is_set():
+                    while self._run and not ev.is_set():
                         # 配置变了（改「启用/直通/目标响度」等）立刻跟着变，
                         # 没变就复用上一份，避免每块 deepcopy
                         ver = self.config.version()
@@ -843,6 +920,10 @@ class Engine:
                             kw.reset()
                             meter.reset()
                             limiter.reset()
+                            # guard 也必须 reset：它记着静音前那一块的尾部电平，
+                            # 恢复的第一块会被判成「不连续」，于是从那个早已不存在的
+                            # 电平淡入 —— 听感就是恢复瞬间「噗」一下。
+                            guard.reset()
                             state["warm"] = 0.0
                             state["gain"] = min(0.0, float(state["gain"]))
                             state["fresh"] = True
@@ -854,6 +935,7 @@ class Engine:
                                 meter.reset()
                                 # 清掉前瞻缓冲里的旧音频，别在恢复时吐出一段 2ms 的残响
                                 limiter.reset()
+                                guard.reset()
                                 state["warm"] = 0.0
                                 state["gain"] = min(0.0, float(state["gain"]))
                                 state["fresh"] = True
@@ -988,23 +1070,23 @@ class Engine:
             except Exception:
                 self._thread_error = traceback.format_exc()
                 self._last_trace = self._thread_error
-                self._stop.set()
+                ev.set()
 
         set_timer_resolution()     # 1ms 定时精度：小块长才稳
         t1 = threading.Thread(target=capture, name="Cap", daemon=True)
         t2 = threading.Thread(target=playback, name="Play", daemon=True)
         t1.start()
         t2.start()
-        while self._run and not self._stop.is_set():
+        while self._run and not ev.is_set():
             if not (t1.is_alive() and t2.is_alive()):
                 break
             # 运行途中被远程桌面挤掉（或用户打开/关闭「接管远程桌面」）：
             # 立刻收工回到暂停态，别继续占着 CABLE 和默认输出
             if self._rdp_blocked():
-                self._stop.set()
+                ev.set()
                 break
             time.sleep(0.25)
-        self._stop.set()
+        ev.set()
         t1.join(timeout=1.5)
         t2.join(timeout=1.5)
         restore_timer_resolution()
