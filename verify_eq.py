@@ -150,6 +150,10 @@ check("频段就是 ISO 十段",
       [eq_band_label(b) for b in EQ_BANDS] ==
       ["31.5", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"],
       [eq_band_label(b) for b in EQ_BANDS])
+from config import EQ_GAIN_LIMIT as CFG_LIMIT  # noqa: E402
+from dsp import EQ_GAIN_LIMIT as DSP_LIMIT  # noqa: E402
+check("config 与 dsp 的段增益上限一致", CFG_LIMIT == DSP_LIMIT,
+      "%r vs %r" % (CFG_LIMIT, DSP_LIMIT))
 
 print("== 9) 配置被写坏时 eq_gains 也要规整成十段 ==")
 check("长度不足补 0", _norm_eq_gains([3.0]) == [3.0] + [0.0] * 9)

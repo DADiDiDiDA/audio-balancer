@@ -22,7 +22,7 @@ import procdesc
 import theme
 import ui_kit
 from config import window_size_ok
-from dsp import EQ_BANDS, eq_band_label
+from dsp import EQ_BANDS, EQ_GAIN_LIMIT, eq_band_label
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
@@ -804,7 +804,7 @@ class AppWindow:
         if isinstance(raw, (list, tuple)):
             for i in range(min(10, len(raw))):
                 v = _as_float(raw[i], 0.0)
-                out[i] = max(-12.0, min(12.0, v))
+                out[i] = max(-EQ_GAIN_LIMIT, min(EQ_GAIN_LIMIT, v))
         return out
 
     def _eq_matches(self, spec, gains):
@@ -856,9 +856,10 @@ class AppWindow:
         bh = 268
         sx0, sx1 = x + 80, x + w - 34
         step = (sx1 - sx0) / 10.0
-        # 网格：±12 / ±6 / 0，0 dB 用深一点的线，方便一眼看出「平直」在哪
-        for db in (12, 6, 0, -6, -12):
-            gy = top + bh * (1.0 - (db + 12.0) / 24.0)
+        # 网格：±上限 / ±一半 / 0，0 dB 用深一点的线，方便一眼看出「平直」在哪
+        for db in (EQ_GAIN_LIMIT, EQ_GAIN_LIMIT / 2.0, 0.0,
+                   -EQ_GAIN_LIMIT / 2.0, -EQ_GAIN_LIMIT):
+            gy = top + bh * (1.0 - (db + EQ_GAIN_LIMIT) / (2.0 * EQ_GAIN_LIMIT))
             p.cv.create_line(sx0 - 10, gy, sx1 + 10, gy,
                              fill=pal["dim"] if db == 0 else pal["line"])
             p.text(x + 26, gy, ("+%d" % db) if db > 0 else ("%d" % db),
@@ -867,7 +868,7 @@ class AppWindow:
 
         for i, hz in enumerate(EQ_BANDS):
             cx = sx0 + step * (i + 0.5)
-            p.vslider(cx, top, bh, -12, 12, 1, gains[i],
+            p.vslider(cx, top, bh, -EQ_GAIN_LIMIT, EQ_GAIN_LIMIT, 1, gains[i],
                       (lambda v, idx=i: self._on_eq_gain(idx, v)),
                       on_release=self._flush_eq)
             p.text(cx, top + bh + 22, eq_band_label(hz), 8, pal["dim"], anchor="center")
@@ -897,7 +898,7 @@ class AppWindow:
         """拖推子：写配置 + 自动启用 + 预设高亮跳到「自定义」。"""
         gains = self._eq_gains()
         try:
-            gains[int(i)] = max(-12.0, min(12.0, float(v)))
+            gains[int(i)] = max(-EQ_GAIN_LIMIT, min(EQ_GAIN_LIMIT, float(v)))
         except (TypeError, ValueError, IndexError):
             return
         self.config.update({"eq_gains": gains})

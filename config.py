@@ -29,6 +29,12 @@ except Exception:
 
 _MISSING = object()      # 区分「键不存在」和「键的值是 None」
 
+# 单段 EQ 的上限（dB）。和 dsp.EQ_GAIN_LIMIT 必须一致：
+# config 负责"把写坏的配置夹回合法范围"，dsp 负责"把目标增益夹住"，
+# 两边不一致就会出现"界面显示 +12、实际按 +15 算"这种鬼话。
+# verify_eq.py 有一条断言盯着这两个常量。
+EQ_GAIN_LIMIT = 12.0
+
 DEFAULTS = {
     # 均衡
     "enabled": True,
@@ -168,7 +174,7 @@ def _norm_eq_gains(value):
             continue
         if x != x or x in (float("inf"), float("-inf")):
             continue
-        out[i] = max(-12.0, min(12.0, x))
+        out[i] = max(-EQ_GAIN_LIMIT, min(EQ_GAIN_LIMIT, x))
     return out
 
 

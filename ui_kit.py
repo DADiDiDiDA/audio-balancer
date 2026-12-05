@@ -228,14 +228,13 @@ class VSlider:
     """
 
     def __init__(self, cv, hits, cx, top, height, lo, hi, step, value, on_change, pal,
-                 disabled=False, fmt=None, on_release=None):
+                 disabled=False, on_release=None):
         self.cv, self.pal = cv, pal
         self.cx, self.top, self.h = float(cx), float(top), float(height)
         self.lo, self.hi = float(lo), float(hi)
         self.step = float(step) if step else 0.5
         self.on_change = on_change or (lambda v: None)
         self.on_release = on_release
-        self.fmt = fmt or (lambda v: "%+.0f" % v)
         self.disabled = bool(disabled)
         self.value = self._snap(float(value))
         tw = 6.0
@@ -485,9 +484,9 @@ class Painter:
         return s
 
     def vslider(self, cx, top, height, lo, hi, step, value, on_change,
-                disabled=False, fmt=None, on_release=None):
+                disabled=False, on_release=None):
         s = VSlider(self.cv, self.hits, cx, top, height, lo, hi, step, value,
-                    on_change, self.pal, disabled=disabled, fmt=fmt,
+                    on_change, self.pal, disabled=disabled,
                     on_release=on_release)
         self.widgets.append(s)
         return s
