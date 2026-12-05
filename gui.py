@@ -749,7 +749,7 @@ class AppWindow:
                 self._on_pre, fmt=lambda v: "%+.0f dB" % v,
                 tip="整体先降这么多再处理：等于把音量基准放低，同时给限幅器留更多余量。")
         p.text(x + 22, ly + 150,
-               "直通：不做响度均衡，原样送到耳机（处理前降低与系统音量仍然生效，保留 0 dBTP 过载保护）",
+               "直通：跳过响度均衡、原样送出（处理前降低与系统音量仍生效）",
                9, pal["sub"])
         p.toggle(x + w - 24 - 46, ly + 142,
                  lambda: bool(cfg.get("passthrough", False)), self._on_passthrough)
@@ -1050,8 +1050,8 @@ class AppWindow:
                width=w - 48, anchor="nw")
         p.text(x + 24, cy + 134, "自动静音", 10, pal["accent"], bold=True)
         p.text(x + 24, cy + 154,
-               "名单里的程序在后台（最小化 / 挂机）时静音它自己，回到前台立刻恢复；"
-               "可选地在前台时丢弃你手动调过的音量、统一成固定值。",
+               "名单里的程序在后台（最小化/挂机）时静音它自己，回到前台立刻恢复；"
+               "也可让它在后台时只压低、不完全静音。",
                9, pal["sub"], width=w - 48, anchor="nw")
         p.divider(x + 24, cy + 202, w - 48)
         p.text(x + 24, cy + 216,
