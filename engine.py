@@ -928,6 +928,10 @@ class Engine:
                             kw.reset()
                             meter.reset()
                             limiter.reset()
+                            # 静音期间用户可能改过 EQ：先用最新配置刷新目标，
+                            # reset 才会落在「他想要的音色」上，而不是静音前的旧值
+                            eq.set_targets(cfg.get("eq_gains"), cfg.get("eq_enabled", False),
+                                           cfg.get("passthrough", False))
                             eq.reset()
                             # guard 也必须 reset：它记着静音前那一块的尾部电平，
                             # 恢复的第一块会被判成「不连续」，于是从那个早已不存在的
@@ -944,6 +948,9 @@ class Engine:
                                 meter.reset()
                                 # 清掉前瞻缓冲里的旧音频，别在恢复时吐出一段 2ms 的残响
                                 limiter.reset()
+                                eq.set_targets(cfg.get("eq_gains"),
+                                               cfg.get("eq_enabled", False),
+                                               cfg.get("passthrough", False))
                                 eq.reset()
                                 guard.reset()
                                 state["warm"] = 0.0

@@ -26,7 +26,7 @@ from dsp import EQ_BANDS, EQ_GAIN_LIMIT, eq_band_label
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 
 SIDE_W = 192
 
@@ -192,7 +192,9 @@ class AppWindow:
         # 频率均衡页的控件引用（切页后旧对象作废，render 里会重置）
         self.eq_seg = None
         self.eq_toggle = None
+        self.eq_sliders = []
         self.eq_val_labels = []
+        self.eq_desc = None
 
         root.title(APP_TITLE)
         # window_size 是纯文本配置，被改坏时（"abc" / "940" / ""）直接交给 Tk
@@ -313,6 +315,13 @@ class AppWindow:
         s.bind("<Motion>", self._side_motion)
         # 顶层窗口自己的位置/尺寸变化：用来重抓毛玻璃底（绑定加在最后，别覆盖别家）
         self.root.bind("<Configure>", self._on_root_configure, add="+")
+        # 窗口失焦（Alt-Tab / 拖到别的窗口上松手）：丢掉"正在拖"的状态。
+        # 否则 Windows 下那次 ButtonRelease 可能根本没送到画布，_active 一直留着，
+        # 回到窗口后鼠标一动就继续改值（不用按键）—— 十根推子并排时特别容易误碰。
+        self.root.bind("<FocusOut>", lambda e: self._drop_drag(), add="+")
+
+    def _drop_drag(self):
+        self._active = None
 
     @staticmethod
     def _hit_at(hits, x, y):
@@ -601,7 +610,9 @@ class AppWindow:
         self.m_lat = None
         self.eq_seg = None
         self.eq_toggle = None
+        self.eq_sliders = []
         self.eq_val_labels = []
+        self.eq_desc = None
         self._live = {}             # 画布重建了，缓存的「上次显示值」全部作废
 
         W = max(self.body.winfo_width(), 640)
@@ -834,7 +845,9 @@ class AppWindow:
         gains = self._eq_gains()
         self.eq_seg = None
         self.eq_toggle = None
+        self.eq_sliders = []
         self.eq_val_labels = []
+        self.eq_desc = None
 
         p.text(x, y + 6, "频率均衡", 18, bold=True)
         p.text(x, y + 34,
@@ -868,9 +881,10 @@ class AppWindow:
 
         for i, hz in enumerate(EQ_BANDS):
             cx = sx0 + step * (i + 0.5)
-            p.vslider(cx, top, bh, -EQ_GAIN_LIMIT, EQ_GAIN_LIMIT, 1, gains[i],
-                      (lambda v, idx=i: self._on_eq_gain(idx, v)),
-                      on_release=self._flush_eq)
+            sl = p.vslider(cx, top, bh, -EQ_GAIN_LIMIT, EQ_GAIN_LIMIT, 1, gains[i],
+                           (lambda v, idx=i: self._on_eq_gain(idx, v)),
+                           on_release=self._flush_eq)
+            self.eq_sliders.append(sl)
             p.text(cx, top + bh + 22, eq_band_label(hz), 8, pal["dim"], anchor="center")
             # 数值放最下面一行、只在与 0 不同时才显示：平直状态下一片干净
             self.eq_val_labels.append(
@@ -888,8 +902,8 @@ class AppWindow:
                                 idx, self._on_eq_preset)
         p.button(x + w - 24 - 104, cy2 + 52, 104, 34, "全部归零",
                  self._on_eq_flat, kind="ghost")
-        p.text(x + 22, cy2 + 100, EQ_PRESETS[idx][2], 9, pal["dim"],
-               width=w - 48, anchor="nw")
+        self.eq_desc = p.text(x + 22, cy2 + 100, EQ_PRESETS[idx][2], 9, pal["dim"],
+                              width=w - 48, anchor="nw")
 
     def _on_eq_enabled(self, v):
         self._set("eq_enabled", bool(v))
@@ -935,7 +949,61 @@ class AppWindow:
             self.config.update({"eq_gains": list(spec), "eq_preset": name,
                                 "eq_enabled": True})
         self._mark_change()
-        self.root.after(10, self.render)
+        # 就地更新推子/高亮/说明，不整页重绘：整页重绘会销毁正在处理的 Segment，
+        # 而且一旦用户在这几毫秒里切了页，延迟重绘会画到「新页面」上、把新页面的
+        # 下拉框重置回配置里的旧值（这曾在设备页造成过偶发的「选了设备没生效」）。
+        if self.page == "eq":
+            self._sync_eq_widgets()
+        else:
+            self._after_render("eq")
+
+    def _after_render(self, page, delay=10):
+        """延后重绘：避开"在回调里销毁正在处理的控件"，且切页后不再重画别的页。"""
+        self.root.after(int(delay), lambda: self._render_same_page(page))
+
+    def _render_same_page(self, page):
+        """延迟重绘只在「还停在同一页」时执行。
+
+        预设回调里延迟 render 是为了不在回调中销毁正在处理的控件；但用户可能
+        立刻切页，这时重绘的就是别的页面 —— 会把输入框/下拉框重置成配置值。
+        """
+        if self.page == page:
+            self.render()
+
+    def _sync_eq_widgets(self):
+        """按配置刷新 EQ 页的推子位置、数值、预设高亮、开关和说明（不重绘）。"""
+        if self._painter is None:
+            return
+        gains = self._eq_gains()
+        cv = self._painter.cv
+        for i, sl in enumerate(self.eq_sliders):
+            try:
+                sl.set_value(gains[i])
+            except Exception:
+                pass
+            if i < len(self.eq_val_labels):
+                try:
+                    cv.itemconfigure(self.eq_val_labels[i],
+                                     text=_eq_gain_text(gains[i]))
+                except Exception:
+                    pass
+        idx = self._eq_preset_index()
+        if self.eq_seg is not None:
+            try:
+                self.eq_seg.index = idx
+                self.eq_seg._place()
+            except Exception:
+                pass
+        if self.eq_toggle is not None and bool(self.config.get("eq_enabled", False)):
+            try:
+                self.eq_toggle.set_on(True)
+            except Exception:
+                pass
+        if self.eq_desc is not None:
+            try:
+                cv.itemconfigure(self.eq_desc, text=EQ_PRESETS[idx][2])
+            except Exception:
+                pass
 
     def _on_eq_flat(self):
         self._on_eq_preset(1)
@@ -1350,6 +1418,16 @@ class AppWindow:
             self._set_foot(" · ".join(parts), pal["sub"])
         elif err:
             self._set_foot(str(err), pal["err"])
+        elif self.page == "eq":
+            # 直通时 EQ 是被跳过的（engine 里 passthrough 优先），但页面上的
+            # 开关还亮着 —— 不说一句用户会以为「EQ 坏了」。
+            if bool(self.config.get("passthrough", False)):
+                self._set_foot("「直通」开着：频率均衡当前不生效（去「响度均衡」页关掉直通）",
+                               pal["warn"])
+            elif not bool(self.config.get("eq_enabled", False)):
+                self._set_foot("频率均衡未启用：拖任意一根推子会自动开启", pal["dim"])
+            else:
+                self._set_foot("频率均衡已启用 · 改动立刻生效并自动保存", pal["sub"])
         elif waiting:
             self._set_foot("等待声音进入 CABLE：在 Windows 里播放任意声音即可开始", pal["warn"])
         else:
@@ -1656,8 +1734,10 @@ class AppWindow:
             # 「自定义」= 显式的"我不跟预设"，不写任何参数，但要记住这个选择
             self.config.set("loud_preset", "custom")
         self._mark_change()
-        # 重画一次把各字段的数值/禁用态刷新到新预设（延后到本事件处理完再重建）
-        self.root.after(10, self.render)
+        # 重画一次把各字段的数值/禁用态刷新到新预设（延后到本事件处理完再重建）。
+        # 只在还停在本页时才重画：用户可能立刻切页，那时重画的是别的页面，
+        # 会把那个页面的下拉框/输入框重置成配置里的值。
+        self._after_render("loudness")
 
     def _on_enabled(self, v):
         self._set("enabled", bool(v))
@@ -1667,7 +1747,7 @@ class AppWindow:
 
     def _on_mode(self, i):
         self._set("level_mode", "auto" if i == 1 else "limit")
-        self.root.after(10, self.render)
+        self._after_render("loudness")
 
     def _on_target(self, v):
         self._set("target_lufs", float(v))
@@ -1736,7 +1816,7 @@ class AppWindow:
                        self.pal["sub"] if ok else self.pal["err"], hold=4.0)
         if not ok:
             # 写注册表失败时开关已经翻过去了，不重画会一直显示错误的状态
-            self.root.after(10, self.render)
+            self._after_render("about")
 
     def _on_block(self, v):
         """缓冲改动要重建会话才生效；拖动时别每格都重连，停手 0.6 秒再应用。"""

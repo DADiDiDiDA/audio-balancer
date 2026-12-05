@@ -229,8 +229,13 @@ check("导航到「频率均衡」", app.page == "eq", app.page)
 check("十根推子都建出来了", len(app.eq_val_labels) == 10, len(app.eq_val_labels))
 
 i_voice = [i for i, (n, _s, _d) in enumerate(EQ_PRESETS) if n == "人声"][0]
+painter_before = app._painter
 app._on_eq_preset(i_voice)
 root.update()
+check("点预设不整页重绘（painter 还是同一个）", app._painter is painter_before)
+check("点预设后推子立即到位",
+      [s.value for s in app.eq_sliders] == [float(x) for x in EQ_PRESETS[i_voice][1]],
+      [s.value for s in app.eq_sliders])
 check("点「人声」写入了十段增益", cfg.get("eq_gains")[7] == 3.0, cfg.get("eq_gains"))
 check("点预设会自动启用", cfg.get("eq_enabled") is True, cfg.get("eq_enabled"))
 check("预设名记下来了", cfg.get("eq_preset") == "人声", cfg.get("eq_preset"))
@@ -248,6 +253,41 @@ check("拖推子自动启用", cfg.get("eq_enabled") is True, cfg.get("eq_enable
 check("拖推子后预设变「自定义」", app._eq_preset_index() == 0, app._eq_preset_index())
 check("数值文字只在非 0 时显示", _eq_gain_text(0.0) == "" and _eq_gain_text(4.0) == "+4",
       _eq_gain_text(4.0))
+
+# 切页后仍能点预设：不能把当前页（设备页）画回去，也不能重置下拉框
+app._goto("device")
+for _ in range(3):
+    root.update()
+    time.sleep(0.02)
+app.var_output.set("耳机 (2- Realtek(R) Audio)")
+root.update()
+app._on_eq_preset(i_voice)
+for _ in range(3):
+    root.update()
+    time.sleep(0.02)
+check("在别的页触发 EQ 预设不会切页", app.page == "device", app.page)
+check("也不会重置正在编辑的下拉框", app.var_output.get() == "耳机 (2- Realtek(R) Audio)",
+      app.var_output.get())
+
+# 脚注要能说清「为什么不生效」
+app._goto("eq")
+for _ in range(3):
+    root.update()
+    time.sleep(0.02)
+
+
+def _foot_text():
+    items = app.body.find_withtag("foot")
+    return app.body.itemcget(items[0], "text") if items else ""
+
+
+cfg.set("passthrough", True)
+app._update_live()
+check("直通时提示 EQ 不生效", "直通" in _foot_text(), _foot_text())
+cfg.set("passthrough", False)
+cfg.set("eq_enabled", False)
+app._update_live()
+check("未启用时提示拖推子会自动开启", "自动开启" in _foot_text(), _foot_text())
 
 root.destroy()
 app = None
