@@ -543,7 +543,7 @@ class Painter:
                 return
         lst.append(widget)
 
-    def entry(self, x, y, w, h, var, on_commit=None, show=None):
+    def entry(self, x, y, w, h, var, on_commit=None, show=None, placeholder=""):
         shape(self.cv, x, y, w, h, 9, fill=self.pal["card2"], outline=self.pal["line"])
         e = tk.Entry(self.cv, textvariable=var, bd=0, relief="flat",
                      bg=self.pal["card2"], fg=self.pal["text"],
@@ -554,11 +554,54 @@ class Painter:
         self.cv.create_window(x + 12, y + h / 2.0, window=e, anchor="w",
                               width=int(w - 24), height=int(h - 8))
 
+        # 空输入框给一句灰色提示（Tk 的 Entry 没有 placeholder）：
+        # 用一个同位置的 Label 盖在上面，点它就聚焦输入框，聚焦/有字时隐藏。
+        # 这样「添加进程名」这种空白框不再让人猜该填什么。
+        if placeholder:
+            ph = tk.Label(self.cv, text=placeholder, bg=self.pal["card2"],
+                          fg=self.pal["dim"], font=(FONT, 10), anchor="w",
+                          bd=0, highlightthickness=0, padx=0, pady=0)
+            ph_id = self.cv.create_window(x + 12, y + h / 2.0, window=ph,
+                                          anchor="w", width=int(w - 24),
+                                          height=int(h - 8))
+            ph.bind("<Button-1>",
+                    lambda _e, _i=ph_id, _w=e: (self.cv.itemconfigure(_i, state="hidden"),
+                                                _w.focus_set()))
+            self._track(ph)
+
+            def sync_ph(*_a, _e=e, _i=ph_id, _v=var):
+                try:
+                    if not _e.winfo_exists():
+                        return
+                    empty = not str(_v.get() or "")
+                    focused = _e.focus_get() == _e
+                    self.cv.itemconfigure(
+                        _i, state="hidden" if (focused or not empty) else "normal")
+                except Exception:
+                    pass
+
+            e.bind("<FocusIn>", lambda _e, _i=ph_id: self.cv.itemconfigure(_i, state="hidden"),
+                   add="+")
+            e.bind("<FocusOut>", lambda _e: sync_ph(), add="+")
+            # 变量是跨页复用的（var_newgame）：每次重绘都 trace_add 会越积越多，
+            # 旧的回调还握着已销毁的控件。先解掉上一轮再挂新的。
+            prev = getattr(var, "_ph_trace", None)
+            if prev:
+                try:
+                    var.trace_remove("write", prev)
+                except Exception:
+                    pass
+            try:
+                var._ph_trace = var.trace_add("write", lambda *_a: sync_ph())
+            except Exception:
+                pass
+            sync_ph()
+
         def commit(*_):
             if on_commit:
                 on_commit()
         e.bind("<Return>", commit)
-        e.bind("<FocusOut>", commit)
+        e.bind("<FocusOut>", commit, add="+")
         self._track(e)
         return e
 

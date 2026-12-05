@@ -26,7 +26,7 @@ from dsp import EQ_BANDS, EQ_GAIN_LIMIT, eq_band_label
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 
 SIDE_W = 192
 
@@ -1111,17 +1111,19 @@ class AppWindow:
                                  fmt=lambda v: "%.0f%%" % (v * 100),
                                  tip="只对这个程序生效，默认跟随上面的「默认前台音量」")
         p.text(x + 258, ey + 54, "备注", 10, pal["sub"])
-        p.entry(x + 294, ey + 42, 250, 30, self.m_note_var, self._save_note)
+        p.entry(x + 294, ey + 42, 250, 30, self.m_note_var, self._save_note,
+                placeholder="备注（可选）")
         p.button(x + 552, ey + 42, 78, 30, "保存备注", self._save_note,
                  kind="soft")
 
         ry = ey + 94
-        p.entry(x + 22, ry, 202, 32, self.var_newgame, self._add_game)
-        p.button(x + 232, ry, 62, 32, "添加", self._add_game)
-        p.button(x + 302, ry, 88, 32, "删除选中", self._del_game, kind="ghost")
-        p.button(x + 398, ry, 100, 32, "恢复默认名单", self._reset_games,
+        p.entry(x + 22, ry, 300, 32, self.var_newgame, self._add_game,
+                placeholder="进程名，或粘贴 exe 路径")
+        p.button(x + 332, ry, 62, 32, "添加", self._add_game)
+        p.button(x + 404, ry, 88, 32, "删除选中", self._del_game, kind="ghost")
+        # 「恢复默认名单」放到行尾：和添加/删除这类常用操作分开，减少误点
+        p.button(x + w - 140, ry, 118, 32, "恢复默认名单", self._reset_games,
                  kind="ghost")
-        p.text(x + 512, ry + 10, "例：MuMuPlayer.exe", 9, pal["dim"])
         self._sync_pick()
 
     def _list_metrics(self):
@@ -1307,19 +1309,21 @@ class AppWindow:
 
         cy = y + 62
         p.card(x, cy, w, 258)
-        p.text(x + 24, cy + 28, "一个程序做两件事", 11, bold=True)
-        p.text(x + 24, cy + 60, "响度均衡", 10, pal["accent"], bold=True)
-        p.text(x + 24, cy + 80,
-               "从 CABLE 虚拟声卡采集正在播放的声音，按 ITU-R BS.1770 测节目响度，"
-               "自动电平把它拉进目标范围，再经软限幅送到耳机。", 9, pal["sub"],
-               width=w - 48, anchor="nw")
-        p.text(x + 24, cy + 134, "自动静音", 10, pal["accent"], bold=True)
-        p.text(x + 24, cy + 154,
-               "名单里的程序在后台（最小化/挂机）时静音它自己，回到前台立刻恢复；"
-               "也可让它在后台时只压低、不完全静音。",
+        p.text(x + 24, cy + 26, "一个程序做三件事", 11, bold=True)
+        p.text(x + 24, cy + 54, "响度均衡", 10, pal["accent"], bold=True)
+        p.text(x + 24, cy + 72,
+               "把节目响度拉进目标范围：偏小的提上来、偏大的压下去，再经软限幅送到耳机。",
                9, pal["sub"], width=w - 48, anchor="nw")
-        p.divider(x + 24, cy + 202, w - 48)
-        p.text(x + 24, cy + 216,
+        p.text(x + 24, cy + 102, "频率均衡", 10, pal["accent"], bold=True)
+        p.text(x + 24, cy + 120,
+               "十段图形 EQ（31.5Hz–16kHz，±12dB）：只改音色、不改总音量，按需开启。",
+               9, pal["sub"], width=w - 48, anchor="nw")
+        p.text(x + 24, cy + 150, "自动静音", 10, pal["accent"], bold=True)
+        p.text(x + 24, cy + 168,
+               "名单里的程序切到后台就静音，回到前台按设定音量恢复。",
+               9, pal["sub"], width=w - 48, anchor="nw")
+        p.divider(x + 24, cy + 198, w - 48)
+        p.text(x + 24, cy + 214,
                "只读系统音量滑块、绝不修改它；也不改各程序音量（自动静音例外：退出时按原值恢复）。",
                9, pal["dim"], width=w - 48, anchor="nw")
 
@@ -2126,7 +2130,18 @@ class AppWindow:
 
     def _reset_games(self):
         from config import DEFAULTS
-        self._set("mute_games", sorted(DEFAULTS["mute_games"], key=str.lower))
+        defaults = sorted(DEFAULTS["mute_games"], key=str.lower)
+        self._set("mute_games", defaults)
+        # 名单恢复默认后，自定义程序被移出名单：它们单独的音量/备注也要一起清掉，
+        # 否则配置里会一直躺着不再生效的键（删除单个时是这么做的，这里要对齐）
+        lows = {g.lower() for g in defaults}
+        for key in ("mute_fg_map", "mute_note_map"):
+            cur = dict(self.config.get(key) or {})
+            drop = [k for k in cur if k not in lows]
+            if drop:
+                for k in drop:
+                    cur.pop(k, None)
+                self._set(key, cur)
         self._fill_list()
 
     # ---- 设备 ----
