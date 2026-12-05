@@ -128,6 +128,32 @@ class Toggle:
         self._job = self.cv.after(16, self._step) if self.pos != target else None
 
 
+    def set_on(self, on, animate=True):
+        """外部改了配置时同步开关外观（不回调 on_toggle）。
+
+        用在哪：图形均衡里「拖一下推子就自动启用」，这时配置已经变成 True，
+        但开关图元还是关的样子 —— 不刷新就会「明明在生效，却显示关着」。
+        """
+        on = bool(on)
+        if on == self.on:
+            return
+        self.on = on
+        try:
+            self.cv.itemconfigure(self.track,
+                                  image=self.img_on if on else self.img_off)
+        except Exception:
+            pass
+        if animate:
+            self._start()
+            return
+        self.pos = 1.0 if on else 0.0
+        try:
+            self.cv.coords(self.knob, self._kx() - self.r,
+                           self.y + self.h / 2.0 - self.r)
+        except Exception:
+            pass
+
+
 class Slider:
     """滑块：拖 / 点都跟着走，值按 step 吸附。"""
 
@@ -192,6 +218,96 @@ class Slider:
 
     def _drag(self, x, y=None):
         self._press(x)
+
+
+class VSlider:
+    """竖直滑块（图形均衡的推子）：y 越小值越大，拖 / 点都跟着走。
+
+    和 Slider 只差坐标轴：0 在中间，往上提是正增益。旋钮做成扁的一段，
+    十根并排看起来才像 EQ，而不是十个圆点。
+    """
+
+    def __init__(self, cv, hits, cx, top, height, lo, hi, step, value, on_change, pal,
+                 disabled=False, fmt=None, on_release=None):
+        self.cv, self.pal = cv, pal
+        self.cx, self.top, self.h = float(cx), float(top), float(height)
+        self.lo, self.hi = float(lo), float(hi)
+        self.step = float(step) if step else 0.5
+        self.on_change = on_change or (lambda v: None)
+        self.on_release = on_release
+        self.fmt = fmt or (lambda v: "%+.0f" % v)
+        self.disabled = bool(disabled)
+        self.value = self._snap(float(value))
+        tw = 6.0
+        self.track = cv.create_rectangle(self.cx - tw / 2, self.top,
+                                         self.cx + tw / 2, self.top + self.h,
+                                         fill=pal["line"] if self.disabled else pal["track"],
+                                         outline="")
+        self.fill = cv.create_rectangle(self.cx - tw / 2, self.top,
+                                        self.cx + tw / 2, self.top,
+                                        fill=pal["dim"] if self.disabled else pal["accent"],
+                                        outline="")
+        self.kw, self.kh = 22.0, 11.0
+        # 旋钮必须有描边：浅色主题下卡片本来就是白的，纯白旋钮等于看不见
+        self.knob = shape(cv, self.cx - self.kw / 2, self.top, self.kw, self.kh, 3,
+                          fill=pal["card2"] if self.disabled else "#ffffff",
+                          outline=pal["line"])
+        self._draw()
+        if not self.disabled:
+            hit = {"box": (self.cx - 14, self.top - 12,
+                           self.cx + 14, self.top + self.h + 12),
+                   "press": self._press, "drag": self._drag, "cursor": "hand2"}
+            if self.on_release is not None:
+                hit["release"] = self._fire_release
+            hits.append(hit)
+
+    def _fire_release(self):
+        try:
+            self.on_release()
+        except Exception:
+            pass
+
+    def _snap(self, v):
+        v = min(max(v, self.lo), self.hi)
+        if self.step > 0:
+            v = round((v - self.lo) / self.step) * self.step + self.lo
+        return round(min(max(v, self.lo), self.hi), 4)
+
+    def _y(self, v):
+        span = (self.hi - self.lo) or 1.0
+        return self.top + self.h * (1.0 - (v - self.lo) / span)
+
+    def _draw(self):
+        y = self._y(self.value)
+        z = self._y(0.0) if self.lo < 0.0 < self.hi else self.top + self.h
+        try:
+            self.cv.coords(self.fill, self.cx - 3, min(y, z), self.cx + 3, max(y, z))
+            self.cv.coords(self.knob, self.cx - self.kw / 2, y - self.kh / 2)
+        except Exception:
+            pass
+
+    def set_value(self, v, notify=False):
+        self.value = self._snap(float(v))
+        self._draw()
+        if notify:
+            self.on_change(self.value)
+
+    def _where(self, y):
+        span = (self.hi - self.lo) or 1.0
+        return self._snap(self.hi - (y - self.top) / max(self.h, 1.0) * span)
+
+    def _press(self, x=None, y=None):
+        if y is None:
+            return False
+        v = self._where(y)
+        if abs(v - self.value) > 1e-9:
+            self.value = v
+            self._draw()
+            self.on_change(v)
+        return True
+
+    def _drag(self, x=None, y=None):
+        self._press(x, y)
 
 
 class Segment:
@@ -365,6 +481,14 @@ class Painter:
     def slider(self, x, y, w, lo, hi, step, value, on_change, disabled=False, fmt=None):
         s = Slider(self.cv, self.hits, x, y, w, lo, hi, step, value, on_change,
                    self.pal, disabled=disabled, fmt=fmt)
+        self.widgets.append(s)
+        return s
+
+    def vslider(self, cx, top, height, lo, hi, step, value, on_change,
+                disabled=False, fmt=None, on_release=None):
+        s = VSlider(self.cv, self.hits, cx, top, height, lo, hi, step, value,
+                    on_change, self.pal, disabled=disabled, fmt=fmt,
+                    on_release=on_release)
         self.widgets.append(s)
         return s
 

@@ -78,6 +78,14 @@ DEFAULTS = {
     "gain_release_ms": 900.0,
     # 直通：完全不做响度处理，只搬运（排查问题 / 只想要自动静音时用）
     "passthrough": False,
+    # ---- 十段图形均衡（频率均衡，只改音色）----
+    # 默认关、全平直：装上就能用，但不会偷偷改你的音色。
+    "eq_enabled": False,
+    # 十个段的增益（dB），顺序与 dsp.EQ_BANDS 一致：
+    # 31.5 / 63 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k
+    "eq_gains": [0.0] * 10,
+    # 当前选中的 EQ 预设：名字 / "custom" / ""（空 = 按数值反推，兼容旧配置）
+    "eq_preset": "",
     # 设备
     "input_device": "",
     "output_device": "",
@@ -144,6 +152,24 @@ def window_size_ok(value):
         return False
     w, h = int(m.group(1)), int(m.group(2))
     return 600 <= w <= 6000 and 500 <= h <= 4000
+
+
+def _norm_eq_gains(value):
+    """把 eq_gains 规整成「正好 10 个、都是 -12..+12 的有限数」。
+
+    配置文件是纯文本，长度不对（手改少了几个）、元素是字符串/NaN 都可能出现；
+    界面按下标取段、引擎按段算系数，长度不对会直接 IndexError。
+    """
+    out = [0.0] * 10
+    for i in range(min(10, len(value or []))):
+        try:
+            x = float(value[i])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if x != x or x in (float("inf"), float("-inf")):
+            continue
+        out[i] = max(-12.0, min(12.0, x))
+    return out
 
 
 def _coerce(default, value):
@@ -271,6 +297,8 @@ class Config:
                             self.load_error = ("配置项 window_size 不是合法尺寸（%r），"
                                                "已改用默认值" % v)
                             continue
+                        if k == "eq_gains":
+                            v = _norm_eq_gains(v)
                         if self._data.get(k) != v:
                             self._data[k] = v
                             changed = True

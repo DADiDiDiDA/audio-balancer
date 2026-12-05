@@ -22,14 +22,15 @@ import procdesc
 import theme
 import ui_kit
 from config import window_size_ok
+from dsp import EQ_BANDS, eq_band_label
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.8.11"
+VERSION = "1.9.0"
 
 SIDE_W = 192
 
-NAV = [("loudness", "响度均衡"), ("mute", "自动静音"),
+NAV = [("loudness", "响度均衡"), ("eq", "频率均衡"), ("mute", "自动静音"),
        ("device", "音频设备"), ("about", "关于")]
 
 METER_LO, METER_HI = -45.0, -5.0
@@ -69,6 +70,32 @@ PRESET_KEYS = ("level_mode", "target_lufs", "target_range_db",
                "max_boost_db", "max_attenuation_db",
                "gain_attack_ms", "gain_release_ms")
 
+# 十段图形均衡的预设（单位 dB，顺序同 dsp.EQ_BANDS：
+# 31.5 / 63 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k）。
+# 和响度预设一样，None = 自定义：不写入任何数值，只记录"当前是手动模式"。
+EQ_PRESETS = [
+    ("自定义", None,
+     "手动模式：下面十根推子自己调；点上面任意预设可一键套用。"),
+    ("平直", [0.0] * 10,
+     "全部归零，完全不染色（也是出厂状态）。"),
+    ("人声", [0.0, -1.0, -2.0, -1.0, 0.0, 1.0, 3.0, 3.0, 1.0, 0.0],
+     "压掉 125~250Hz 的浑浊、抬起 2~4kHz 的清晰度：对白、播客、语音更清楚。"),
+    ("低音增强", [5.0, 4.0, 3.0, 1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0],
+     "只加 31~125Hz，中高频不动；整体响度会被响度均衡拉回来，不会变吵。"),
+    ("高频柔化", [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -2.0, -3.0, -4.0, -5.0],
+     "削 4kHz 以上：齿音、嘶声、劣质音源刺耳时用。"),
+]
+
+
+def _eq_gain_text(v):
+    """推子下面的小数字：0 不显示（平直时整行干净），其余带符号。"""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(v) or abs(v) < 0.5:
+        return ""
+    return "%+d" % int(round(v))
 
 
 def _as_float(v, default=0.0):
@@ -162,6 +189,10 @@ class AppWindow:
         self._cfg_out_seen = config.get("output_device", "") or ""
         self._cfg_in_seen = config.get("input_device", "") or ""
         self._poll_err_at = 0.0
+        # 频率均衡页的控件引用（切页后旧对象作废，render 里会重置）
+        self.eq_seg = None
+        self.eq_toggle = None
+        self.eq_val_labels = []
 
         root.title(APP_TITLE)
         # window_size 是纯文本配置，被改坏时（"abc" / "940" / ""）直接交给 Tk
@@ -303,7 +334,15 @@ class AppWindow:
             hit["drag"](ev.x, ev.y)
 
     def _release(self, ev):
+        hit = self._active
         self._active = None
+        # 松手时再落盘一次：拖动期间 0.4 秒才合并写一次，核心要等 mtime 才读到，
+        # 直接 save_now() 能把「松手到听见效果」的延迟从 ~0.7s 压到 ~0.3s。
+        if hit and hit.get("release"):
+            try:
+                hit["release"]()
+            except Exception:
+                pass
 
     def _motion(self, ev):
         hit = self._hit_at(self._hits, ev.x, ev.y)
@@ -560,6 +599,9 @@ class AppWindow:
         self.m_default = None
         self.m_actual = None
         self.m_lat = None
+        self.eq_seg = None
+        self.eq_toggle = None
+        self.eq_val_labels = []
         self._live = {}             # 画布重建了，缓存的「上次显示值」全部作废
 
         W = max(self.body.winfo_width(), 640)
@@ -753,6 +795,160 @@ class AppWindow:
                9, pal["sub"])
         p.toggle(x + w - 24 - 46, ly + 142,
                  lambda: bool(cfg.get("passthrough", False)), self._on_passthrough)
+
+    # ---------------------------------------------------------------- 频率均衡
+    def _eq_gains(self):
+        """配置里的十段增益，规整成长度固定、数值合法的一份拷贝。"""
+        raw = self.config.get("eq_gains", None)
+        out = [0.0] * 10
+        if isinstance(raw, (list, tuple)):
+            for i in range(min(10, len(raw))):
+                v = _as_float(raw[i], 0.0)
+                out[i] = max(-12.0, min(12.0, v))
+        return out
+
+    def _eq_matches(self, spec, gains):
+        if spec is None:
+            return False
+        return all(abs(float(spec[i]) - float(gains[i])) < 0.05 for i in range(10))
+
+    def _eq_preset_index(self):
+        """当前该高亮哪一档：配置里的 eq_preset 说了算，缺省才按数值反推。"""
+        sel = str(self.config.get("eq_preset", "") or "")
+        gains = self._eq_gains()
+        if sel == "custom":
+            return 0
+        for i, (name, spec, _desc) in enumerate(EQ_PRESETS):
+            if name == sel:
+                return i if self._eq_matches(spec, gains) else 0
+        if sel:                       # 预设列表改过 / 名字不认识
+            return 0
+        for i, (_name, spec, _desc) in enumerate(EQ_PRESETS):
+            if self._eq_matches(spec, gains):
+                return i
+        return 0
+
+    def _page_eq(self, p, x, y, w, H):
+        pal = self.pal
+        cfg = self.config
+        gains = self._eq_gains()
+        self.eq_seg = None
+        self.eq_toggle = None
+        self.eq_val_labels = []
+
+        p.text(x, y + 6, "频率均衡", 18, bold=True)
+        p.text(x, y + 34,
+               "十段图形均衡（Hz）：只改音色，不改总音量；拖任意一段会自动启用",
+               10, pal["sub"])
+
+        # ---- 卡片一：十根推子 + 网格 ----
+        cy = y + 58
+        p.card(x, cy, w, 404)
+        p.section(x + 22, cy + 22, "频率响应",
+                  tip="每段覆盖约一个倍频程。改动有 80ms 平滑，拖动时不会爆音；"
+                      "提升带来的峰值由后面的限幅器兜住。")
+        p.text(x + w - 90, cy + 28, "启用频率均衡", 10, pal["sub"], anchor="e")
+        self.eq_toggle = p.toggle(x + w - 24 - 46, cy + 24,
+                                  lambda: bool(cfg.get("eq_enabled", False)),
+                                  self._on_eq_enabled)
+
+        top = cy + 76
+        bh = 268
+        sx0, sx1 = x + 80, x + w - 34
+        step = (sx1 - sx0) / 10.0
+        # 网格：±12 / ±6 / 0，0 dB 用深一点的线，方便一眼看出「平直」在哪
+        for db in (12, 6, 0, -6, -12):
+            gy = top + bh * (1.0 - (db + 12.0) / 24.0)
+            p.cv.create_line(sx0 - 10, gy, sx1 + 10, gy,
+                             fill=pal["dim"] if db == 0 else pal["line"])
+            p.text(x + 26, gy, ("+%d" % db) if db > 0 else ("%d" % db),
+                   8, pal["dim"], anchor="w")
+        p.text(x + 26, top - 18, "dB", 8, pal["dim"], anchor="w")
+
+        for i, hz in enumerate(EQ_BANDS):
+            cx = sx0 + step * (i + 0.5)
+            p.vslider(cx, top, bh, -12, 12, 1, gains[i],
+                      (lambda v, idx=i: self._on_eq_gain(idx, v)),
+                      on_release=self._flush_eq)
+            p.text(cx, top + bh + 22, eq_band_label(hz), 8, pal["dim"], anchor="center")
+            # 数值放最下面一行、只在与 0 不同时才显示：平直状态下一片干净
+            self.eq_val_labels.append(
+                p.text(cx, top + bh + 38, _eq_gain_text(gains[i]), 8,
+                       pal["sub"], anchor="center"))
+
+        # ---- 卡片二：预设 ----
+        cy2 = cy + 420
+        p.card(x, cy2, w, 132)
+        p.section(x + 22, cy2 + 22, "预设",
+                  tip="点一下整套套用；手动拖过任何一段就变成「自定义」。")
+        idx = self._eq_preset_index()
+        self.eq_seg = p.segment(x + 22, cy2 + 52, 440, 34,
+                                [name for name, _s, _d in EQ_PRESETS],
+                                idx, self._on_eq_preset)
+        p.button(x + w - 24 - 104, cy2 + 52, 104, 34, "全部归零",
+                 self._on_eq_flat, kind="ghost")
+        p.text(x + 22, cy2 + 100, EQ_PRESETS[idx][2], 9, pal["dim"],
+               width=w - 48, anchor="nw")
+
+    def _on_eq_enabled(self, v):
+        self._set("eq_enabled", bool(v))
+
+    def _on_eq_gain(self, i, v):
+        """拖推子：写配置 + 自动启用 + 预设高亮跳到「自定义」。"""
+        gains = self._eq_gains()
+        try:
+            gains[int(i)] = max(-12.0, min(12.0, float(v)))
+        except (TypeError, ValueError, IndexError):
+            return
+        self.config.update({"eq_gains": gains})
+        # 拖了就说明想听效果：开关顺手打开，否则"拖了半天没反应"
+        if not bool(self.config.get("eq_enabled", False)):
+            self.config.set("eq_enabled", True)
+            if self.eq_toggle is not None:
+                try:
+                    self.eq_toggle.set_on(True)
+                except Exception:
+                    pass
+        if str(self.config.get("eq_preset", "") or "") != "custom":
+            self.config.set("eq_preset", "custom")
+            if self.eq_seg is not None:
+                try:
+                    self.eq_seg.index = 0
+                    self.eq_seg._place()
+                except Exception:
+                    pass
+        # 只改这一根下面的数字，不整页重绘（重绘会把正在拖的控件拆掉）
+        lab = self.eq_val_labels[i] if i < len(self.eq_val_labels) else None
+        if lab is not None and self._painter is not None:
+            try:
+                self._painter.cv.itemconfigure(lab, text=_eq_gain_text(gains[i]))
+            except Exception:
+                pass
+        self._mark_change()
+
+    def _on_eq_preset(self, i):
+        name, spec, _desc = EQ_PRESETS[i]
+        if spec is None:
+            self.config.set("eq_preset", "custom")
+        else:
+            self.config.update({"eq_gains": list(spec), "eq_preset": name,
+                                "eq_enabled": True})
+        self._mark_change()
+        self.root.after(10, self.render)
+
+    def _on_eq_flat(self):
+        self._on_eq_preset(1)
+
+    def _flush_eq(self):
+        """松开推子：立刻落盘，核心下一轮 mtime 检查（0.3s）就能读到。
+
+        不重建链路（EQ 是热参数，重连会断一下声音），所以只 save_now。
+        """
+        try:
+            self.config.save_now()
+        except Exception:
+            pass
+        self._refresh_save()
 
     def _page_mute(self, p, x, y, w, H):
         pal = self.pal

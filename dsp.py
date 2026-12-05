@@ -1,14 +1,15 @@
 """通用 DSP 小工具：分贝换算、包络跟随、增益平滑、峰值限幅、真峰值限制、
-块边界去咔哒、多声道下混。
+块边界去咔哒、多声道下混、十段图形均衡。
 
 所有函数按块（block）处理，适合实时音频线程使用。
 时间常数按"块"更新：dt = blocksize / sr（秒），避免把采样率误当成调用频率。
 
-注意：本程序做的是**响度均衡**（把节目响度拉进目标范围），不是多段频率 EQ。
-早先这里有一个没人调用的 `VoiceEnhancer`（三段 Biquad 人声突显），容易让人
-误以为界面上的"均衡"是频率均衡器 —— 已删除，真要做多段 EQ 请重新设计
-（要同时考虑界面、预设和相位失真），不要把这个死代码当成半成品。
+两件事别混：
+  · 音量均衡（响度均衡）在 engine.py 里，按 BS.1770 测节目响度、只用单个宽带增益；
+  · 频率均衡在本文件的 GraphicEQ，只改音色、不改响度。
 """
+import math
+
 import numpy as np
 from scipy.signal import lfilter
 
@@ -275,7 +276,159 @@ class ClickGuard:
 _DOWNMIX_CACHE = {}
 
 
-# ---------------------------------------------------------------- 真峰值限幅
+# ---------------------------------------------------------------- 十段图形 EQ
+# ISO 十个倍频程中心频率。放在 dsp 里是因为界面画刻度、引擎算系数必须用同一份，
+# 两边不一致就会出现「拖了没反应」或者「标签和实际频点对不上」。
+EQ_BANDS = (31.5, 63.0, 125.0, 250.0, 500.0,
+            1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
+EQ_GAIN_LIMIT = 12.0        # 单段最多 ±12 dB
+
+
+def eq_band_label(hz):
+    """31.5 → "31"，1000 → "1k"。轴上空间小，不能写全。"""
+    hz = float(hz)
+    if hz >= 1000.0:
+        v = hz / 1000.0
+        return ("%d" % v if abs(v - round(v)) < 1e-9 else "%.1f" % v) + "k"
+    return ("%d" % hz if abs(hz - round(hz)) < 1e-9 else "%.1f" % hz)
+
+
+class GraphicEQ:
+    """十段图形均衡：级联 peaking biquad，每段约占一个倍频程（Q≈1.41）。
+
+    为什么是级联二阶节，而不是"每块做一次 FFT、乘上频响、再 IFFT"：
+      · 级联二阶节是最小相位，拖一个段不会让别的频段相位乱跳；
+      · 每块换一套频响会在块边界产生不连续 —— 那就是持续的「噗噗」声，
+        和早期 ClickGuard 无条件交叉淡化犯的是同一类错。
+    代价是 10 个 lfilter，实测每 10ms 块约 0.12ms（单核 1.2%），只在非平直时跑。
+
+    三个必须做对的地方：
+      1) **保留滤波器状态 zi**：不保留等于每块从零状态启动，块首有瞬态；
+      2) **增益平滑**：滑块阶跃 +12dB 会让系数突变（爆音），这里用 80ms
+         一阶平滑追上目标再重算系数；
+      3) **全平直时整个跳过**：默认配置就是平直的，这时候一次 lfilter 都不跑。
+    """
+
+    def __init__(self, samplerate, channels, bands=EQ_BANDS, q=1.41, tau=0.08):
+        self.sr = float(samplerate)
+        self.ch = int(channels)
+        self.bands = tuple(float(b) for b in bands)
+        self.n = len(self.bands)
+        self.q = float(q)
+        self._tau = float(tau)
+        self._target = [0.0] * self.n
+        self._cur = [0.0] * self.n
+        self._coef = [self._design(self.bands[i], 0.0) for i in range(self.n)]
+        self._zi = [np.zeros((2, self.ch), dtype=np.float64) for _ in range(self.n)]
+        self._bypassed = True
+        self._key = None
+
+    # ---------- 系数 ----------
+    def _design(self, f0, gain_db):
+        """RBJ Audio EQ Cookbook 的 peaking 系数，按 a0 归一化。"""
+        # 极点跑到单位圆外会指数发散（听感是巨大的噪声，比不处理糟得多）：
+        # 采样率低时 16k 段贴近奈奎斯特，这里必须夹住。
+        f0 = min(max(float(f0), 10.0), self.sr * 0.45)
+        A = 10.0 ** (float(gain_db) / 40.0)
+        w0 = 2.0 * math.pi * f0 / self.sr
+        alpha = math.sin(w0) / (2.0 * self.q)
+        cw = math.cos(w0)
+        b0 = 1.0 + alpha * A
+        b1 = -2.0 * cw
+        b2 = 1.0 - alpha * A
+        a0 = 1.0 + alpha / A
+        a1 = -2.0 * cw
+        a2 = 1.0 - alpha / A
+        return (np.array([b0 / a0, b1 / a0, b2 / a0], dtype=np.float64),
+                np.array([1.0, a1 / a0, a2 / a0], dtype=np.float64))
+
+    # ---------- 目标 ----------
+    def set_targets(self, gains, enabled=True, passthrough=False):
+        """设定各段目标增益（dB）。热路径每块都会调，值没变就立刻返回。"""
+        tgt = []
+        use = bool(enabled) and not bool(passthrough) and gains is not None
+        for i in range(self.n):
+            v = 0.0
+            if use and i < len(gains):
+                try:
+                    v = float(gains[i])
+                except (TypeError, ValueError, IndexError):
+                    v = 0.0
+                if not math.isfinite(v):
+                    v = 0.0
+                v = max(-EQ_GAIN_LIMIT, min(EQ_GAIN_LIMIT, v))
+            tgt.append(v)
+        key = tuple(round(v, 3) for v in tgt)
+        if key == self._key:
+            return False
+        self._key = key
+        self._target = tgt
+        return True
+
+    def reset(self):
+        """重建链路 / 进出静音快路径：状态清零，增益直接落到目标值。
+
+        不直接落到目标的话，重连后的第一段音乐要花 80ms 才滑到设定音色 ——
+        听感是「开头闷一下」。
+        """
+        self._cur = list(self._target)
+        self._coef = [self._design(self.bands[i], self._cur[i]) for i in range(self.n)]
+        self._zi = [np.zeros((2, self.ch), dtype=np.float64) for _ in range(self.n)]
+        self._bypassed = all(abs(g) < 0.005 for g in self._cur)
+
+    # ---------- 处理 ----------
+    def process(self, x):
+        """处理一块 (frames, channels)。全平直时原样返回（零开销）。
+
+        判断「要不要干活」必须同时看目标值和当前值：用户刚把 EQ 关掉时目标
+        已经是 0，但当前值还在往回滑（80ms 平滑），这时候直接跳过会"啪"一下
+        从 +12dB 掉到 0dB。
+        """
+        active = (any(abs(g) >= 0.005 for g in self._target)
+                  or any(abs(g) >= 0.005 for g in self._cur))
+        if not active:
+            self._bypassed = True
+            return x
+        y = np.asarray(x, dtype=np.float64)
+        if y.ndim != 2:
+            y = y[:, None]
+        if y.shape[1] != self.ch:
+            # 单声道 / 声道数不符时补齐：zi 是按 self.ch 建的，不补会抛形状错误
+            if y.shape[1] > self.ch:
+                y = y[:, :self.ch]
+            else:
+                y = np.pad(y, ((0, 0), (0, self.ch - y.shape[1])))
+        frames = y.shape[0]
+        if frames <= 0:
+            return y
+
+        # 增益平滑：一阶低通，80ms 到 63%。系数只在真的变了之后重算。
+        dt = frames / max(self.sr, 1.0)
+        k = 1.0 - math.exp(-max(dt, 0.0) / self._tau)
+        moved = False
+        for i in range(self.n):
+            d = self._target[i] - self._cur[i]
+            if abs(d) < 0.005:
+                continue
+            self._cur[i] += d * k
+            if abs(self._target[i] - self._cur[i]) < 0.01:
+                self._cur[i] = self._target[i]
+            moved = True
+        if moved:
+            self._coef = [self._design(self.bands[i], self._cur[i])
+                          for i in range(self.n)]
+
+        if self._bypassed:
+            # 从直通切回处理：上一次的滤波器状态已经过期，必须清零
+            self._zi = [np.zeros((2, self.ch), dtype=np.float64) for _ in range(self.n)]
+            self._bypassed = False
+
+        for i in range(self.n):
+            b, a = self._coef[i]
+            y, self._zi[i] = lfilter(b, a, y, axis=0, zi=self._zi[i])
+        return y
+
+
 def _lagrange_coeffs(npoints=8, ts=(0.25, 0.5, 0.75)):
     """n 点拉格朗日插值在 t=0.25/0.5/0.75 处的系数（t 位于中间两个采样之间）。
 

@@ -31,7 +31,8 @@ from pycaw.pycaw import AudioSession, AudioUtilities  # noqa: F401
 import soundcard as sc
 
 import session
-from dsp import ClickGuard, DcBlocker, TruePeakLimiter, downmix_to_stereo
+from dsp import (ClickGuard, DcBlocker, GraphicEQ, TruePeakLimiter,
+                 downmix_to_stereo)
 from loudness import KWeighting, SlidingLUFS
 from wasapi_raw import RawPlayer
 
@@ -708,6 +709,13 @@ class Engine:
         kw = KWeighting(SR, CHANNELS)
         meter = SlidingLUFS(SR, window_ms=self._num(cfg, "lufs_window_ms", 1000, 200, 5000))
         dc = DcBlocker(SR, fc=self._num(cfg, "dc_blocker_hz", 10, 1, 120), channels=CHANNELS)
+        # 十段图形均衡：放在「去直流之后、量响度之前」。
+        # 顺序有讲究：响度均衡看到的就是用户听到的音色，否则把低频提上来以后
+        # 测到的还是提升前的响度，AGC 会把整体再压下去，表现为「EQ 一开就变小」。
+        eq = GraphicEQ(SR, CHANNELS)
+        eq.set_targets(cfg.get("eq_gains"), cfg.get("eq_enabled", False),
+                       cfg.get("passthrough", False))
+        eq.reset()
 
         state = {"gain": 0.0, "lufs": -70.0, "underrun": 0, "warm": 0.0,
                  # fresh：启动/静音恢复后的第一段音频，允许「要衰减就直接落位」
@@ -920,6 +928,7 @@ class Engine:
                             kw.reset()
                             meter.reset()
                             limiter.reset()
+                            eq.reset()
                             # guard 也必须 reset：它记着静音前那一块的尾部电平，
                             # 恢复的第一块会被判成「不连续」，于是从那个早已不存在的
                             # 电平淡入 —— 听感就是恢复瞬间「噗」一下。
@@ -935,6 +944,7 @@ class Engine:
                                 meter.reset()
                                 # 清掉前瞻缓冲里的旧音频，别在恢复时吐出一段 2ms 的残响
                                 limiter.reset()
+                                eq.reset()
                                 guard.reset()
                                 state["warm"] = 0.0
                                 state["gain"] = min(0.0, float(state["gain"]))
@@ -956,6 +966,12 @@ class Engine:
 
                         x = np.clip(x, -4.0, 4.0)
                         x = dc.process(x)
+
+                        # 频率均衡：在测响度之前改音色。目标值变了（拖滑块/开关）
+                        # 会先做 80ms 平滑再换系数，所以这里每块调一次是安全的。
+                        eq.set_targets(cfg.get("eq_gains"), cfg.get("eq_enabled", False),
+                                       cfg.get("passthrough", False))
+                        x = eq.process(x)
 
                         # 测量在增益之前：闭环天然稳定
                         state["lufs"] = float(meter.update(kw.process(x)))
