@@ -10,13 +10,27 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtGui import QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 
-from .qt_theme import THEME, qc
+from .qt_theme import THEME, flat, qc, tint
 from .qt_widgets import NumberStepper
 
 EQ_LIMIT = 12.0          # 推子行程 ±12 dB，与 dsp.GraphicEQ 的增益范围一致
+
+# 绘图区几何：曲线和推子排共用同一套常量，上下边界与 0 dB 线严格对齐，
+# 并排放在一起时「曲线上第 i 个点」和「第 i 根推子的手柄」高度一致。
+EQ_H = 248.0             # 控件总高
+EQ_GUTTER = 32.0         # 左侧 dB 刻度沟
+EQ_TOP = 12.0            # 顶部留白（手柄到 ±12 时也不出界）
+EQ_BOTTOM = 44.0         # 底部两行文字：频率 + 数值
+
+
+def _plot_rect(w: float, h: float) -> QRectF:
+    """曲线 / 推子排共用的绘图区（dB 刻度线画在这里面）。"""
+    return QRectF(EQ_GUTTER, EQ_TOP,
+                  max(80.0, w - EQ_GUTTER - 8.0),
+                  max(60.0, h - EQ_TOP - EQ_BOTTOM))
 
 
 def _font(size: int, bold: bool = False) -> QFont:
@@ -192,20 +206,24 @@ class LevelMeter(QWidget):
 class VerticalFader(QWidget):
     """EQ 推子：竖直拖动，上增下减，双击归零，滚轮微调。
 
-    自绘而不是 QSlider：要画 0 dB 中线和「已推起来」的那一段，QSS 做不到；
-    而且十根并排时原生样式的滑轨宽度在 125% 缩放下会粗细不一。
+    只画「轨道 + 已推起的一段 + 手柄」，刻度线和频段名由外面的 EQBank 统一画 ——
+    十根推子共享同一套网格，才不会有十条参差不齐的短线。几何由 EQBank 摆，
+    本控件不设固定尺寸。
     """
 
     valueChanged = Signal(float)
 
-    def __init__(self, value: float = 0.0, label: str = "", parent=None):
+    TRACK_W = 4.0
+    PAD = 6.0            # 手柄到顶/底时也不出界
+
+    def __init__(self, value: float = 0.0, parent=None):
         super().__init__(parent)
         self._v = max(-EQ_LIMIT, min(EQ_LIMIT, float(value)))
-        self._label = label
         self._drag = False
-        self.setFixedSize(42, 196)
+        self._hover = False
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("拖动调整 · 双击归零 · 滚轮 0.5 dB")
 
     def value(self) -> float:
         return self._v
@@ -221,9 +239,9 @@ class VerticalFader(QWidget):
 
     # ---------- 几何 ----------
     def _track(self) -> tuple[float, float, float]:
-        """返回 (中心 x, 顶, 底)。上下各留 22px 给刻度文字。"""
+        """返回 (中心 x, 顶, 底)。上下各留 PAD，手柄正好抵到 ±12 dB。"""
         r = QRectF(self.rect())
-        return r.center().x(), r.top() + 22, r.bottom() - 22
+        return r.center().x(), r.top() + self.PAD, r.bottom() - self.PAD
 
     def _y(self, v: float) -> float:
         _, top, bot = self._track()
@@ -256,8 +274,14 @@ class VerticalFader(QWidget):
         step = 0.5 if e.angleDelta().y() > 0 else -0.5
         self.setValue(self._v + step, emit=True)
 
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
     def leaveEvent(self, e) -> None:
         self._drag = False
+        self._hover = False
         self.update()
         super().leaveEvent(e)
 
@@ -267,83 +291,140 @@ class VerticalFader(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         cx, top, bot = self._track()
+        tw = self.TRACK_W
 
         # 轨道
         track = QPainterPath()
-        track.addRoundedRect(QRectF(cx - 2.5, top, 5, bot - top), 2.5, 2.5)
-        painter.fillPath(track, qc(p.text, 0.14))
+        track.addRoundedRect(QRectF(cx - tw / 2, top, tw, bot - top), tw / 2, tw / 2)
+        painter.fillPath(track, qc(p.text, 0.14 if p.dark else 0.11))
 
-        # 从 0 到当前值的那一段
+        # 从 0 dB 到当前值的那一段
         y0, yv = self._y(0.0), self._y(self._v)
         if abs(yv - y0) > 0.5:
             seg = QPainterPath()
-            seg.addRoundedRect(QRectF(cx - 2.5, min(y0, yv), 5, abs(yv - y0)), 2.5, 2.5)
-            painter.fillPath(seg, qc(p.accent, 0.80))
+            seg.addRoundedRect(QRectF(cx - tw / 2, min(y0, yv), tw, abs(yv - y0)),
+                               tw / 2, tw / 2)
+            painter.fillPath(seg, qc(p.accent, 0.85))
 
-        # 0 dB 中线
-        painter.setPen(QPen(qc(p.text, 0.26), 1.2))
-        painter.drawLine(QPointF(cx - 11, y0), QPointF(cx + 11, y0))
-
-        # 手柄
-        hw, hh = (28.0, 15.0) if (self._drag or self.underMouse()) else (24.0, 13.0)
+        # 手柄：悬停/拖动时略微放大
+        active = self._drag or self._hover
+        hw = min(self.width() - 4.0, 28.0 if active else 24.0)
+        hh = 15.0 if active else 13.0
         knob = QPainterPath()
         knob.addRoundedRect(QRectF(cx - hw / 2, yv - hh / 2, hw, hh), 6, 6)
         grad = QLinearGradient(cx, yv - hh / 2, cx, yv + hh / 2)
         grad.setColorAt(0.0, qc(p.accent))
-        grad.setColorAt(1.0, qc(p.accent, 0.82))
+        grad.setColorAt(1.0, qc(p.accent, 0.84))
         painter.fillPath(knob, grad)
-        painter.setPen(QPen(qc(p.accent_on, 0.55), 1))
+        painter.setPen(QPen(qc(p.accent_on, 0.45), 1))
         painter.drawPath(knob)
-
-        # 频段名
-        painter.setFont(_font(11 if len(self._label) <= 3 else 10))
-        painter.setPen(QPen(qc(p.text_dim)))
-        painter.drawText(QRectF(self.rect().left(), self.rect().bottom() - 16,
-                                self.width(), 16), Qt.AlignCenter, self._label)
         painter.end()
 
 
 class EQCurve(QWidget):
-    """十段曲线：网格 + 折线 + 十个点。高度固定，宽度自适应。"""
+    """响应曲线：dB 网格 + 折线 + 十个可拖动的点。
 
-    def __init__(self, gains=None, parent=None):
+    点按列命中（每格一根频段），纵向拖动直接改该段增益 —— 与右侧推子是
+    同一套坐标系，两边高度对得上，看起来是一个整体的「均衡面板」。
+    """
+
+    pointMoved = Signal(int, float)
+
+    def __init__(self, gains=None, labels=None, parent=None):
         super().__init__(parent)
-        self._g = list(gains or [0.0] * 10)
-        self.setFixedHeight(78)
+        self._g = [max(-EQ_LIMIT, min(EQ_LIMIT, float(v)))
+                   for v in (list(gains) if gains else [0.0] * 10)][:10]
+        self._g += [0.0] * (10 - len(self._g))
+        self._labels = list(labels or [""] * 10)
+        self._hover = -1
+        self._drag = -1
+        self.setFixedHeight(int(EQ_H))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip("拖动圆点也能调：一格一段")
 
+    # ---------- 数据 ----------
     def set_gains(self, gains) -> None:
-        g = [max(-EQ_LIMIT, min(EQ_LIMIT, float(v))) for v in gains][:10]
+        g = [max(-EQ_LIMIT, min(EQ_LIMIT, float(v))) for v in list(gains)][:10]
         g += [0.0] * (10 - len(g))
-        if g != self._g:
+        if any(abs(a - b) > 1e-6 for a, b in zip(g, self._g)):
             self._g = g
             self.update()
 
+    def set_labels(self, labels) -> None:
+        self._labels = list(labels)[:10]
+        self.update()
+
+    # ---------- 几何 ----------
+    def _plot(self) -> QRectF:
+        return _plot_rect(self.width(), self.height())
+
+    def _pt(self, i: int, r: QRectF | None = None) -> QPointF:
+        r = r or self._plot()
+        step = r.width() / 10.0
+        return QPointF(r.left() + (i + 0.5) * step,
+                       r.center().y() - self._g[i] / EQ_LIMIT * (r.height() / 2.0))
+
+    def _band_at(self, x: float) -> int:
+        r = self._plot()
+        if x < r.left() - 1 or x > r.right() + 1:
+            return -1
+        return max(0, min(9, int((x - r.left()) / max(1.0, r.width() / 10.0))))
+
+    def _value_at(self, y: float) -> float:
+        r = self._plot()
+        v = (r.center().y() - y) / max(1.0, r.height() / 2.0) * EQ_LIMIT
+        return max(-EQ_LIMIT, min(EQ_LIMIT, v))
+
+    # ---------- 交互 ----------
+    def mousePressEvent(self, e) -> None:
+        if e.button() != Qt.LeftButton:
+            return
+        i = self._band_at(e.position().x())
+        if i >= 0:
+            self._drag = i
+            self._hover = i
+            self.pointMoved.emit(i, self._value_at(e.position().y()))
+            self.update()
+
+    def mouseMoveEvent(self, e) -> None:
+        i = self._band_at(e.position().x())
+        if self._drag >= 0:
+            self.pointMoved.emit(self._drag, self._value_at(e.position().y()))
+        if i != self._hover:
+            self._hover = i
+            self.update()
+
+    def mouseReleaseEvent(self, e) -> None:
+        if self._drag >= 0:
+            self._drag = -1
+            self.update()
+
+    def mouseDoubleClickEvent(self, e) -> None:
+        i = self._band_at(e.position().x())
+        if i >= 0 and e.button() == Qt.LeftButton:
+            self.pointMoved.emit(i, 0.0)
+
+    def leaveEvent(self, e) -> None:
+        self._drag = -1
+        self._hover = -1
+        self.update()
+        super().leaveEvent(e)
+
+    # ---------- 绘制 ----------
     def paintEvent(self, _e) -> None:
         p = THEME.p
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        # 左右不加内边距：这样 step = 宽度/10，点正好落在每格中心，
-        # 与下面推子的中线严丝合缝（留了边距就差 5px，能看出来歪）。
-        r = QRectF(self.rect()).adjusted(0, 8, 0, -8)
-        mid = r.center().y()
+        r = self._plot()
+        mid, half = r.center().y(), r.height() / 2.0
 
-        # 网格
-        painter.setPen(QPen(qc(p.text, 0.07), 1))
-        for f in (0.0, 0.25, 0.75, 1.0):
-            y = r.top() + r.height() * f
-            painter.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-        painter.setPen(QPen(qc(p.text, 0.16), 1))
-        painter.drawLine(QPointF(r.left(), mid), QPointF(r.right(), mid))
+        _draw_panel(painter, self.rect(), p)
+        _draw_grid(painter, r, p)
 
-        n = len(self._g)
-        # 点落在「每格中心」而不是平均分两端：下面十根推子也是按格子等分的，
-        # 这样曲线上的点正对推子中线，看起来是一体的。
-        step = r.width() / max(1, n)
-        pts = [QPointF(r.left() + (i + 0.5) * step,
-                       mid - self._g[i] / EQ_LIMIT * (r.height() / 2)) for i in range(n)]
-
-        # 折线下面的淡填充
+        # 折线 + 淡填充
+        pts = [self._pt(i, r) for i in range(10)]
         area = QPainterPath(QPointF(pts[0].x(), mid))
         for q in pts:
             area.lineTo(q)
@@ -351,16 +432,183 @@ class EQCurve(QWidget):
         area.closeSubpath()
         painter.fillPath(area, qc(p.accent, 0.10))
 
-        # 折线
         path = QPainterPath(pts[0])
         for q in pts[1:]:
             path.lineTo(q)
         painter.setPen(QPen(qc(p.accent), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPath(path)
 
-        # 节点
-        for q in pts:
-            painter.setBrush(p.surface())
-            painter.setPen(QPen(qc(p.accent), 1.6))
-            painter.drawEllipse(q, 2.8, 2.8)
+        # 节点：悬停/拖动的那个实心放大
+        for i, q in enumerate(pts):
+            if i == self._drag or i == self._hover:
+                painter.setBrush(qc(p.accent))
+                painter.setPen(QPen(qc(p.accent_on, 0.55), 1.4))
+                painter.drawEllipse(q, 4.6, 4.6)
+            else:
+                painter.setBrush(p.surface())
+                painter.setPen(QPen(qc(p.accent), 1.6))
+                painter.drawEllipse(q, 3.0, 3.0)
+
+        # 频率刻度（与推子列的列心对齐）
+        step = r.width() / 10.0
+        painter.setFont(_font(9))
+        painter.setPen(QPen(qc(p.text_muted, 0.92)))
+        for i, name in enumerate(self._labels[:10]):
+            if not name:
+                continue
+            painter.drawText(QRectF(r.left() + i * step, r.bottom() + 4, step, 15),
+                             Qt.AlignCenter, name)
         painter.end()
+
+
+class EQBank(QWidget):
+    """十段推子排：共享一套 dB 网格、左侧刻度、底部频率与数值。
+
+    为什么不让每根推子自己画格子：十根各自画，0 dB 线会在控件边缘断开，看着
+    像十段孤立的线。这里用一个父控件统一铺网格、统一排频段名与数值，
+    推子只是浮在上面的手柄轨道。
+    """
+
+    changed = Signal(int, float)
+
+    def __init__(self, gains=None, labels=None, parent=None):
+        super().__init__(parent)
+        self._g = [max(-EQ_LIMIT, min(EQ_LIMIT, float(v)))
+                   for v in (list(gains) if gains else [0.0] * 10)][:10]
+        self._g += [0.0] * (10 - len(self._g))
+        self._labels = list(labels or [""] * 10)
+        self.setFixedHeight(int(EQ_H))
+        self.setMinimumWidth(340)
+        self.setMaximumWidth(480)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+        self.faders: list[VerticalFader] = []
+        self.val_labels: list[QLabel] = []
+        for i in range(10):
+            f = VerticalFader(self._g[i], self)
+            f.valueChanged.connect(lambda v, k=i: self._on_fader(k, v))
+            f.show()
+            self.faders.append(f)
+
+            lab = QLabel(self)
+            lab.setAlignment(Qt.AlignCenter)
+            fx = QFont("Microsoft YaHei UI")
+            fx.setPixelSize(10)
+            lab.setFont(fx)
+            flat(lab)
+            lab.show()
+            self.val_labels.append(lab)
+        self._paint_values()
+
+    # ---------- 数据 ----------
+    def value(self, i: int) -> float:
+        return self._g[i]
+
+    def gains(self) -> list[float]:
+        return list(self._g)
+
+    def set_gains(self, gains) -> None:
+        g = [max(-EQ_LIMIT, min(EQ_LIMIT, float(v))) for v in list(gains)][:10]
+        g += [0.0] * (10 - len(g))
+        for f, v in zip(self.faders, g):
+            f.setValue(v)
+        self._g = [f.value() for f in self.faders]
+        self._paint_values()
+        self.update()
+
+    def set_value(self, i: int, v: float) -> None:
+        """外部（曲线）改值：只移动手柄，不再发信号，避免回环。"""
+        self.faders[i].setValue(v)
+        self._g[i] = self.faders[i].value()
+        self._set_value_label(i)
+        self.update()
+
+    def _on_fader(self, i: int, v: float) -> None:
+        v = round(float(v) * 2) / 2.0
+        if abs(v - self._g[i]) < 1e-9:
+            return
+        self._g[i] = v
+        self._set_value_label(i)
+        self.update()
+        self.changed.emit(i, v)
+
+    # ---------- 数值标签 ----------
+    def _set_value_label(self, i: int) -> None:
+        v = self._g[i]
+        lab = self.val_labels[i]
+        # 0 不写正号：「+0.0」铺满一行太吵，非零值才带符号以示「改动过」
+        lab.setText("0.0" if abs(v) < 0.001 else f"{v:+.1f}")
+        tint(lab, THEME.p.accent if abs(v) > 0.001 else THEME.p.text_muted)
+
+    def _paint_values(self) -> None:
+        for i in range(len(self.val_labels)):
+            self._set_value_label(i)
+
+    def refresh_theme(self) -> None:
+        self._paint_values()
+        for f in self.faders:
+            f.update()
+        self.update()
+
+    # ---------- 布局 ----------
+    def resizeEvent(self, e) -> None:
+        r = _plot_rect(self.width(), self.height())
+        step = r.width() / 10.0
+        fw = max(22.0, min(38.0, step - 5.0))
+        for i, f in enumerate(self.faders):
+            cx = r.left() + (i + 0.5) * step
+            f.setGeometry(int(round(cx - fw / 2)), int(round(r.top() - VerticalFader.PAD)),
+                          int(round(fw)), int(round(r.height() + VerticalFader.PAD * 2)))
+            self.val_labels[i].setGeometry(int(round(cx - step / 2)),
+                                           int(round(r.bottom() + 21)),
+                                           int(round(step)), 16)
+        super().resizeEvent(e)
+
+    # ---------- 绘制 ----------
+    def paintEvent(self, _e) -> None:
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        r = _plot_rect(self.width(), self.height())
+
+        _draw_panel(painter, self.rect(), p)
+        _draw_grid(painter, r, p)
+
+        step = r.width() / 10.0
+        painter.setFont(_font(9))
+        painter.setPen(QPen(qc(p.text_muted, 0.92)))
+        for i, name in enumerate(self._labels[:10]):
+            if not name:
+                continue
+            painter.drawText(QRectF(r.left() + i * step, r.bottom() + 4, step, 15),
+                             Qt.AlignCenter, name)
+        painter.end()
+
+
+# ---------------------------------------------------------------- 绘图小件
+def _draw_panel(painter: QPainter, rect, p) -> None:
+    """曲线 / 推子排的浅色内嵌面板（不是纯白，靠明暗与卡片分开）。"""
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+    painter.fillPath(path, qc(p.text, 0.045 if p.dark else 0.022))
+    painter.setPen(QPen(qc(p.border if not p.dark else p.text, 0.055), 1))
+    painter.drawPath(path)
+
+
+def _draw_grid(painter: QPainter, r: QRectF, p) -> None:
+    """dB 网格 + 左侧刻度。0 dB 线稍重，±12 是边界线。"""
+    mid, half = r.center().y(), r.height() / 2.0
+    for v in (12, 6, 0, -6, -12):
+        y = mid - v / EQ_LIMIT * half
+        strong = v == 0
+        painter.setPen(QPen(qc(p.text, 0.20 if strong else 0.09),
+                            1.3 if strong else 1.0))
+        painter.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+
+    painter.setFont(_font(9))
+    painter.setPen(QPen(qc(p.text_muted, 0.95)))
+    for v in (12, 6, 0, -6, -12):
+        y = mid - v / EQ_LIMIT * half
+        painter.drawText(QRectF(0, y - 8, EQ_GUTTER - 6, 16),
+                         Qt.AlignRight | Qt.AlignVCenter,
+                         "0" if v == 0 else f"{v:+d}")

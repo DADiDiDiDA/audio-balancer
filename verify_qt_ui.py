@@ -200,6 +200,40 @@ def main():
     check("关窗保存窗口尺寸", cfg.get("window_size") == "1120x760",
           cfg.get("window_size"))
 
+    print("\n== 9) 主题切换：分组标题 / 刻度跟色 ==")
+    from ui_qt import qt_theme
+    from ui_qt.qt_widgets import SettingGroup
+
+    groups = win.page_loud.findChildren(SettingGroup)
+    check("分组标题建出来了", len(groups) >= 3, len(groups))
+    qt_theme.THEME.set_mode("dark")
+    win.apply_theme()
+    dark_css = groups[0].styleSheet()
+    qt_theme.THEME.set_mode("light")
+    win.apply_theme()
+    light_css = groups[0].styleSheet()
+    check("切深色后标题用深色主题的 text_dim",
+          qt_theme.PALETTES[("acrylic", True)].text_dim in dark_css, dark_css)
+    check("切回浅色后标题跟着变深",
+          qt_theme.PALETTES[("acrylic", False)].text_dim in light_css, light_css)
+    check("EQ 推子排跟着主题刷新", win.page_eq.bank.val_labels[0].text() == "0.0",
+          win.page_eq.bank.val_labels[0].text())
+
+    print("\n== 10) 均衡曲线拖动与推子联动 ==")
+    eq2 = win.page_eq
+    eq2._on_preset("平直")
+    eq2.curve.pointMoved.emit(2, 4.0)
+    check("曲线拖点写进 eq_gains", abs(float(cfg.get("eq_gains")[2]) - 4.0) < 0.01,
+          cfg.get("eq_gains"))
+    check("右侧推子跟着移动", abs(eq2.bank.faders[2].value() - 4.0) < 0.01,
+          eq2.bank.faders[2].value())
+    check("数值标签变成 +4.0", eq2.bank.val_labels[2].text() == "+4.0",
+          eq2.bank.val_labels[2].text())
+    eq2.bank.faders[2].setValue(-6.0, emit=True)
+    check("推子改值曲线同步", abs(eq2.curve._g[2] + 6.0) < 0.01, eq2.curve._g)
+    check("非零推子标签带符号", eq2.bank.val_labels[2].text() == "-6.0",
+          eq2.bank.val_labels[2].text())
+
     print()
     print(f"TOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")
     return 0 if FAIL == 0 else 1

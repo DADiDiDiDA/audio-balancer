@@ -1614,9 +1614,18 @@ class NumberStepper(QWidget):
         self.editor.installEventFilter(self)
         self.editor.editingFinished.connect(self._commit_editor)
         self.editor.textChanged.connect(self._layout_editor)
+        self._style_editor()
+
+    def _style_editor(self) -> None:
+        # 编辑框配色跟主题走：这一步原来只在构造时做，深色主题下切到浅色（或反过来）
+        # 再把数值点开编辑，输入的文字会是「上一种主题」的前景色，几乎看不见。
         scoped(self.editor, "background: transparent;"
                             f"color: {rgba(THEME.p.text, 1.0)};"
                             "border: none; padding: 0 2px 0 0;")
+
+    def refresh_theme(self) -> None:
+        self._style_editor()
+        self.update()
 
     # ---------- 值 ----------
     def value(self) -> int:
@@ -2017,7 +2026,13 @@ class SettingRow(Card):
 
 
 class SettingGroup(QLabel):
-    """设置分组标题（行列表上方的小标题）。"""
+    """设置分组标题（行列表上方的小标题）。
+
+    配色挂在 `_fg_key` 上：页面里的 refresh_labels() 会按这个键重刷，
+    主题（皮肤 / 明暗）一变就跟着改。以前只有构造时上了一次色，程序以深色
+    调色板建完界面再切到浅色，标题就一直是深色主题的 #BCC4D2 —— 在浅色玻璃上
+    淡得几乎看不见，用户截图里的「音量均衡预设」就是这个问题。
+    """
 
     def __init__(self, text: str, parent=None):
         super().__init__(text, parent)
@@ -2026,6 +2041,7 @@ class SettingGroup(QLabel):
         f.setWeight(QFont.DemiBold)
         self.setFont(f)
         self.setContentsMargins(4, 12, 0, 2)
+        self.setProperty("_fg_key", "text_dim")
         tint(self, THEME.p.text_dim)
 
     def refresh_theme(self) -> None:

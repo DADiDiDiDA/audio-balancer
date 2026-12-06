@@ -22,10 +22,10 @@ import ipc
 import procdesc
 from config import DEFAULTS
 from presets import EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS, VERSION
-from .qt_extra import EQCurve, FloatStepper, LevelMeter, VerticalFader
+from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter
 from .qt_theme import GLYPH, THEME, rgba, tint
-from .qt_widgets import (Badge, Card, SegmentedControl, SettingGroup, SettingRow,
-                        ThemedCombo, ToggleSwitch)
+from .qt_widgets import (Badge, Card, NumberStepper, SegmentedControl,
+                        SettingGroup, SettingRow, ThemedCombo, ToggleSwitch)
 
 EQ_LIMIT = 12.0
 LOUD_BY_NAME = {n: spec for n, spec, _d in LOUD_PRESETS}
@@ -248,7 +248,8 @@ class Page(QWidget):
         for r in self.findChildren(SettingRow):
             r.refresh_theme()
         for w in self.findChildren(QWidget):
-            if isinstance(w, (Badge, SegmentedControl, ThemedCombo)):
+            if isinstance(w, (Badge, SegmentedControl, ThemedCombo, SettingGroup,
+                              NumberStepper)):
                 try:
                     w.refresh_theme()
                 except Exception:
@@ -585,43 +586,24 @@ class EqPage(Page):
 
         self.group("频段增益")
         c2 = Card(padding=16)
-        self.curve = EQCurve(self._gains())
-
-        # 推子区限宽并居中：10 根 × 56 = 560。不限宽的话，1220 窗口下
-        # 每根间隔 92px、本体只有 42px，看着像散落的一排线。
-        band = QWidget()
-        band.setMaximumWidth(700)
-        bv = QVBoxLayout(band)
-        bv.setContentsMargins(0, 0, 0, 0)
-        bv.setSpacing(4)
-        bv.addWidget(self.curve)
-
-        faders = QHBoxLayout()
-        faders.setContentsMargins(0, 0, 0, 0)
-        faders.setSpacing(2)
-        self.faders: list[VerticalFader] = []
-        self.val_labels: list[QLabel] = []
-        for i, name in enumerate(EQ_BAND_LABELS):
-            col = QVBoxLayout()
-            col.setContentsMargins(0, 0, 0, 0)
-            col.setSpacing(2)
-            f = VerticalFader(self._gains()[i], name)
-            f.valueChanged.connect(lambda v, k=i: self._on_fader(k, v))
-            col.addWidget(f, 0, Qt.AlignHCenter)
-            vl = _lbl("", 11, "text_dim")
-            vl.setAlignment(Qt.AlignCenter)
-            col.addWidget(vl)
-            faders.addLayout(col, 1)
-            self.faders.append(f)
-            self.val_labels.append(vl)
-        bv.addLayout(faders)
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.addStretch(1)
-        row.addWidget(band, 0)
-        row.addStretch(1)
-        c2.lay.addLayout(row)
+        # 左右分栏：左边看响应曲线（也能直接拖点），右边是推子排。
+        # 原来曲线在上、十根推子限宽 700 居中，1220 窗口下两侧各空出一大片，
+        # 看着像「一窄条漂在卡片中间」。分栏后两块各自撑满，网格与 0 dB 线还对齐。
+        panel = QHBoxLayout()
+        panel.setContentsMargins(0, 0, 0, 0)
+        panel.setSpacing(14)
+        self.curve = EQCurve(self._gains(), EQ_BAND_LABELS)
+        self.bank = EQBank(self._gains(), EQ_BAND_LABELS)
+        self.curve.pointMoved.connect(self._on_band)
+        self.bank.changed.connect(self._on_band)
+        panel.addWidget(self.curve, 1)
+        panel.addWidget(self.bank, 0)
+        c2.lay.addLayout(panel)
         self.v.addWidget(c2)
+
+        # 供校验脚本使用
+        self.faders = self.bank.faders
+        self.val_labels = self.bank.val_labels
 
         self.note = _lbl("", 11, "text_muted", wrap=True)
         self.v.addWidget(self.note)
@@ -645,28 +627,29 @@ class EqPage(Page):
         self.desc.setText(EQ_DESC.get(name, ""))
         self._sync_gains()
 
-    def _on_fader(self, i: int, v: float):
+    def _on_band(self, i: int, v: float):
+        """曲线拖点与推子共用的入口：写配置 + 同步另一侧控件。"""
+        v = round(float(v) * 2) / 2.0
         gains = self._gains()
-        gains[i] = round(float(v) * 2) / 2.0
+        if abs(gains[i] - v) < 1e-6:
+            return
+        gains[i] = v
         self._set("eq_gains", gains)
+        self.bank.set_value(i, v)
         self.curve.set_gains(gains)
-        self.val_labels[i].setText(f"{gains[i]:+.1f}" if abs(gains[i]) > 0.001 else "")
         self._mark_custom()
 
     def _sync_gains(self):
         gains = self._gains()
         self._loading = True
         try:
-            for i, f in enumerate(self.faders):
-                f.setValue(gains[i])
+            self.bank.set_gains(gains)
             self.seg.set_value(self._preset_name())
             self.desc.setText(EQ_DESC.get(self._preset_name(), ""))
             self.tg.setChecked(_b(self.cfg.get("eq_enabled", False)))
         finally:
             self._loading = False
         self.curve.set_gains(gains)
-        for i, lab in enumerate(self.val_labels):
-            lab.setText(f"{gains[i]:+.1f}" if abs(gains[i]) > 0.001 else "")
         self._refresh_note()
 
     def _refresh_note(self):
@@ -688,8 +671,7 @@ class EqPage(Page):
     def refresh_theme(self):
         super().refresh_theme()
         self.curve.update()
-        for f in self.faders:
-            f.update()
+        self.bank.refresh_theme()
 
 
 # ---------------------------------------------------------------- 自动静音
