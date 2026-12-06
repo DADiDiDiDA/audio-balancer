@@ -23,9 +23,9 @@ import procdesc
 from config import DEFAULTS
 from presets import EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS, VERSION
 from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter
-from .qt_theme import GLYPH, THEME, rgba, tint
-from .qt_widgets import (Badge, Card, NumberStepper, SegmentedControl,
-                        SettingGroup, SettingRow, ThemedCombo, ToggleSwitch)
+from .qt_theme import THEME, tint
+from .qt_widgets import (Badge, Card, SegmentedControl, SettingGroup,
+                        SettingRow, ThemedCombo, ToggleSwitch)
 
 EQ_LIMIT = 12.0
 LOUD_BY_NAME = {n: spec for n, spec, _d in LOUD_PRESETS}
@@ -245,13 +245,14 @@ class Page(QWidget):
 
     def refresh_theme(self) -> None:
         refresh_labels(self)
-        for r in self.findChildren(SettingRow):
-            r.refresh_theme()
+        # 按「有没有 refresh_theme()」统一刷，不再写死类型白名单。
+        # 白名单漏掉一个（前两轮的分组标题、分段控件都是这么漏的），异常又被
+        # except 吞掉，表现就是「某些字一直是上一种主题的颜色」。
         for w in self.findChildren(QWidget):
-            if isinstance(w, (Badge, SegmentedControl, ThemedCombo, SettingGroup,
-                              NumberStepper)):
+            fn = getattr(w, "refresh_theme", None)
+            if callable(fn):
                 try:
-                    w.refresh_theme()
+                    fn()
                 except Exception:
                     pass
 

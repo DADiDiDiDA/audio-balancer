@@ -1394,6 +1394,11 @@ class SegmentedControl(QFrame):
         f.setWeight(QFont.DemiBold if bold else QFont.Normal)
         return f
 
+    def refresh_theme(self) -> None:
+        """主题/皮肤变化后重刷：不重刷的话未选中项会一直用建界面时的那个调色板
+        的 text_dim（深色主题的 #BCC4D2 落在浅色底上几乎看不见）。"""
+        self.restyle()
+
     def restyle(self) -> None:
         p = THEME.p
         r = max(8, min(p.radius_btn + 2, 14))
@@ -1415,7 +1420,9 @@ class SegmentedControl(QFrame):
             if active:
                 bg, fg, fw = rgba(p.accent, 0.98), p.accent_on, "600"
             else:
-                bg, fg, fw = "transparent", p.text_dim, "400"
+                # 未选中项用正文色而不是 text_dim：分段控件是「平级选项」，
+                # 不是说明文字。用次级色在浅色玻璃底上会显得像禁用。
+                bg, fg, fw = "transparent", p.text, "400"
             hover = rgba(p.text, 0.10) if not active else rgba(p.accent_hover, 1.0)
             b.setStyleSheet(
                 f"QPushButton{{background:{bg};color:{fg};border:none;{left}{right}"

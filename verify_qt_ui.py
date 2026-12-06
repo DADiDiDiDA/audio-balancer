@@ -219,6 +219,36 @@ def main():
     check("EQ 推子排跟着主题刷新", win.page_eq.bank.val_labels[0].text() == "0.0",
           win.page_eq.bank.val_labels[0].text())
 
+    # 分段控件：未选中项最容易「留在上一种主题的颜色上」（曾经一直是 #BCC4D2）
+    seg = win.page_eq.seg
+    seg_btn = seg.buttons[0] if not seg.buttons[0].isChecked() else seg.buttons[1]
+    qt_theme.THEME.set_mode("dark")
+    win.apply_theme()
+    seg_dark = seg_btn.styleSheet()
+    qt_theme.THEME.set_mode("light")
+    win.apply_theme()
+    seg_light = seg_btn.styleSheet()
+    check("未选中分段切深色后用深色正文色",
+          qt_theme.PALETTES[("acrylic", True)].text in seg_dark, seg_dark)
+    check("未选中分段切浅色后用浅色正文色",
+          qt_theme.PALETTES[("acrylic", False)].text in seg_light, seg_light)
+    check("未选中分段不再用 text_dim",
+          qt_theme.PALETTES[("acrylic", False)].text_dim not in seg_light, seg_light)
+
+    # 全量扫描：浅色下不该有任何控件还留着深色主题的前景色
+    from PySide6.QtWidgets import QWidget
+    dark_p = qt_theme.PALETTES[("acrylic", True)]
+    dark_fgs = {dark_p.text.lower(), dark_p.text_dim.lower(), dark_p.text_muted.lower()}
+    stale = []
+    for w in win.findChildren(QWidget):
+        css = w.styleSheet().lower()
+        if not css:
+            continue
+        hit = [d for d in dark_fgs if d in css]
+        if hit:
+            stale.append(f"{w.__class__.__name__}:{hit[0]}")
+    check("浅色下没有控件留用深色主题前景色", not stale, stale[:6])
+
     print("\n== 10) 均衡曲线拖动与推子联动 ==")
     eq2 = win.page_eq
     eq2._on_preset("平直")
