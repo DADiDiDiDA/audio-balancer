@@ -135,10 +135,71 @@ def _watch_events(cmds):
         time.sleep(0.05)
 
 
+def _run_qt():
+    """Qt 界面（默认）。组件库与「自动化更新器」同源，见 ui_qt/。"""
+    import sys as _sys
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QFont, QGuiApplication, QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from config import Config, app_dir
+    from ui_qt.qt_win import MainWindow
+
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(_sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName("音频均衡器")
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(12)
+    app.setFont(f)
+
+    bases = []
+    if getattr(_sys, "frozen", False):
+        bases.append(getattr(_sys, "_MEIPASS", ""))
+    bases.append(app_dir())
+    bases.append(os.path.dirname(os.path.abspath(__file__)))
+    for base in bases:
+        if not base:
+            continue
+        ico = os.path.join(base, "icon.ico")
+        if os.path.exists(ico):
+            app.setWindowIcon(QIcon(ico))
+            break
+
+    config = Config()
+    win = MainWindow(config)
+    win.show()
+    win.raise_()
+    win.activateWindow()
+    code = app.exec()
+    try:
+        config.save_now()
+    except Exception:
+        pass
+    return code
+
+
 def run_ui():
     if not ipc.acquire_mutex(ipc.MUTEX_UI):
         _bring_existing_ui()
         return
+    # 默认 Qt 界面；TK_UI=1 退回旧的 Tk 界面（出问题时的应急开关）
+    if os.environ.get("TK_UI", "") != "1":
+        try:
+            return _run_qt()
+        except Exception:
+            import traceback
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                       "ui_qt_error.log"), "a",
+                          encoding="utf-8") as fh:
+                    fh.write("\n===== Qt 界面启动失败 =====\n")
+                    fh.write(traceback.format_exc())
+            except Exception:
+                pass
+            # Qt 起不来时不能让用户没界面：继续往下走 Tk 版
     theme.set_dpi_aware()
 
     import tkinter as tk

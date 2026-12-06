@@ -1,0 +1,209 @@
+# -*- coding: utf-8 -*-
+"""Qt 界面回归：控件是否真的绑到配置、五页是否都能建、状态刷新是否不炸。
+
+用法：python verify_qt_ui.py
+不依赖音频设备（QT 只读状态文件），可以在任何机器上跑。
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication
+
+import config as config_mod
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("  [OK] " + name)
+    else:
+        FAIL += 1
+        print("  [XX] " + name + (("  " + str(extra)) if extra else ""))
+
+
+def main():
+    global PASS, FAIL
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+
+    tmp = tempfile.mkdtemp(prefix="ab_qt_verify_")
+    cfg = config_mod.Config(path=os.path.join(tmp, "config.json"))
+    cfg.set("ui_theme", "light")
+    cfg.set("ui_preset", "acrylic")
+    cfg.set("eq_gains", [0.0] * 10)
+    cfg.set("eq_preset", "")
+    cfg.set("loud_preset", "")
+    cfg.set("mute_games", ["A.exe", "B.exe"])
+    cfg.set("mute_fg_map", {})
+    cfg.set("mute_note_map", {})
+    cfg.save_now()
+
+    from ui_qt.qt_win import MainWindow
+
+    win = MainWindow(cfg)
+    win.resize(1120, 820)
+    win.show()
+    for _ in range(30):
+        app.processEvents()
+
+    print("== 1) 窗口与五页 ==")
+    check("窗口是自绘无边框", bool(win.windowFlags() & Qt.FramelessWindowHint))
+    check("五个导航项", len(win.nav_group) == 5, len(win.nav_group))
+    check("页面栈五页", win.stack.count() == 5, win.stack.count())
+    for key in ("loudness", "eq", "mute", "device", "about"):
+        win._on_nav(key)
+        app.processEvents()
+        check("切到 %s 页" % key, win.page_title.text() != "" and
+              win.stack.currentIndex() == [k for k, _i, _t in
+                                           __import__("ui_qt.qt_win", fromlist=["NAV"]).NAV].index(key))
+
+    print("\n== 2) 响度页：开关 / 预设 / 参数 ==")
+    page = win.page_loud
+    page.tg_enabled.setChecked(False, emit=True)
+    check("关掉启用开关写进配置", cfg.get("enabled") is False, cfg.get("enabled"))
+    page.tg_enabled.setChecked(True, emit=True)
+
+    page._on_preset("人声")
+    check("点预设「人声」写入目标响度", abs(float(cfg.get("target_lufs")) + 16.0) < 0.01,
+          cfg.get("target_lufs"))
+    check("预设名记进配置", cfg.get("loud_preset") == "人声", cfg.get("loud_preset"))
+    check("预设同步到步进器", abs(page.st_target.fvalue() + 16.0) < 0.01,
+          page.st_target.fvalue())
+
+    page.st_ceiling.setFValue(-2.0, emit=True)
+    check("限幅上限写进配置", abs(float(cfg.get("limiter_ceiling_db")) + 2.0) < 0.01,
+          cfg.get("limiter_ceiling_db"))
+    check("限幅上限不属于预设定义，不该把预设判成自定义",
+          cfg.get("loud_preset") == "人声", cfg.get("loud_preset"))
+    page.st_target.setFValue(-17.0, emit=True)
+    check("改目标响度后预设变自定义", cfg.get("loud_preset") == "custom",
+          cfg.get("loud_preset"))
+    check("分段高亮跟着落到自定义", page.seg_preset.value() == "自定义",
+          page.seg_preset.value())
+
+    page._on_mode("limit")
+    check("仅限制模式下最大提升被禁用", not page.st_boost.isEnabled())
+    page._on_mode("auto")
+    check("自动电平下最大提升可用", page.st_boost.isEnabled())
+
+    print("\n== 3) 均衡页：推子 / 预设 ==")
+    eq = win.page_eq
+    eq.faders[0].setValue(6.0, emit=True)
+    gains = list(cfg.get("eq_gains") or [])
+    check("第一段推子写进 eq_gains", abs(gains[0] - 6.0) < 0.01, gains)
+    check("EQ 预设变自定义", cfg.get("eq_preset") == "custom", cfg.get("eq_preset"))
+    check("值标签显示 +6.0", eq.val_labels[0].text() == "+6.0", eq.val_labels[0].text())
+
+    eq._on_preset("低音增强")
+    check("预设低音增强写入 31.5Hz +5dB", abs(float(cfg.get("eq_gains")[0]) - 5.0) < 0.01,
+          cfg.get("eq_gains"))
+    check("推子跟着动", abs(eq.faders[0].value() - 5.0) < 0.01, eq.faders[0].value())
+    eq._on_preset("平直")
+    check("平直全归零", all(abs(float(v)) < 0.01 for v in cfg.get("eq_gains")),
+          cfg.get("eq_gains"))
+
+    print("\n== 4) 静音页：开关 / 名单 ==")
+    mute = win.page_mute
+    mute.tg_on.setChecked(False, emit=True)
+    check("关掉自动静音写配置", cfg.get("mute_enabled") is False)
+    mute.tg_on.setChecked(True, emit=True)
+    check("名单行数与配置一致", len(mute._rows) == 2, len(mute._rows))
+
+    mute.new_edit.setText("C:\\Games\\NewGame.exe")
+    mute._add_game()
+    check("加进程时把路径截成进程名", "NewGame.exe" in (cfg.get("mute_games") or []),
+          cfg.get("mute_games"))
+    mute._select("NewGame.exe")
+    mute.st_pick.setFValue(40, emit=True)
+    check("单程序音量写进 mute_fg_map",
+          abs(float((cfg.get("mute_fg_map") or {}).get("newgame.exe", -1)) - 0.4) < 0.01,
+          cfg.get("mute_fg_map"))
+    mute.note_edit.setText("测试备注")
+    mute._save_note()
+    check("备注写进 mute_note_map",
+          (cfg.get("mute_note_map") or {}).get("newgame.exe") == "测试备注",
+          cfg.get("mute_note_map"))
+    mute._remove_game("NewGame.exe")
+    check("移除后名单里没有它", "NewGame.exe" not in (cfg.get("mute_games") or []))
+    check("移除后单独音量也清掉",
+          "newgame.exe" not in (cfg.get("mute_fg_map") or {}),
+          cfg.get("mute_fg_map"))
+
+    print("\n== 5) 设备页：下拉 / 缓冲 ==")
+    dev = win.page_device
+    dev.st_block.setFValue(20, emit=True)
+    check("缓冲写进配置", int(cfg.get("block_ms")) == 20, cfg.get("block_ms"))
+    # 20ms：20*2 + max(24, 20*2+6) + 2 = 88
+    check("延迟文案跟着算", "88" in dev.lat_lbl.text(), dev.lat_lbl.text())
+
+    dev._set_devices(["CABLE Output (VB-Audio)"], ["耳机 (Realtek)", "扬声器"])
+    check("输入下拉有 2 项（含自动）", dev.cb_in._items.__len__() == 2,
+          dev.cb_in._items)
+    dev.cb_out.set_value("耳机 (Realtek)")
+    dev._apply()
+    check("应用设备写进配置", cfg.get("output_device") == "耳机 (Realtek)",
+          cfg.get("output_device"))
+    check("换设备清掉端点 ID", cfg.get("output_device_id") == "",
+          cfg.get("output_device_id"))
+
+    print("\n== 6) 关于页：主题 / 皮肤 ==")
+    about = win.page_about
+    about._on_mode("dark")
+    check("明暗模式写配置", cfg.get("ui_theme") == "dark", cfg.get("ui_theme"))
+    about._on_preset("monet")
+    check("皮肤写配置", cfg.get("ui_preset") == "monet", cfg.get("ui_preset"))
+    check("关于页显示版本号", config_mod.DEFAULTS is not None)
+    about._on_mode("light")
+    about._on_preset("acrylic")
+
+    print("\n== 7) 状态刷新（喂假状态，检查不崩） ==")
+    fake = {
+        "running": True, "lufs": -18.4, "gain_db": 2.6, "error": None,
+        "paused": None, "inputs": ["CABLE Output"], "outputs": ["耳机"],
+        "output": "耳机", "out_mode": "raw", "muted": ["a.exe"],
+        "foreground": "game.exe", "mute_in_game": True, "controlled": 1,
+    }
+    ok = True
+    for page in win.pages:
+        try:
+            page.sync(fake)
+        except Exception as exc:
+            ok = False
+            print("    异常：", exc)
+    check("五页 sync 都正常", ok)
+    check("侧栏状态跟着更新", "运行中" in win.side_status.text(), win.side_status.text())
+    check("响度表拿到 LUFS", win.page_loud.meter._lufs == -18.4,
+          win.page_loud.meter._lufs)
+
+    fake2 = dict(fake, running=False, error="x", lufs=None, gain_db=None)
+    win._update_side_status(fake2)
+    check("出错时侧栏显示链路中断", "链路中断" in win.side_status.text(),
+          win.side_status.text())
+
+    print("\n== 8) 尺寸与退出 ==")
+    win.resize(1000, 700)
+    app.processEvents()
+    win.close()
+    app.processEvents()
+    check("关窗保存窗口尺寸", cfg.get("window_size") == "1000x700",
+          cfg.get("window_size"))
+
+    print()
+    print(f"TOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

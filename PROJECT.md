@@ -125,6 +125,8 @@ WASAPI 补静音就是那声轻微「刺啦」。
 音量均衡预设（`LOUD_PRESETS`，一次写入目标/范围/上下限/快慢）+ 悬停说明气泡 |
 | `ui_kit.py` | 自绘控件：圆角卡片、开关、滑块、按钮、列表——PIL 超采样抗锯齿贴到 Canvas；
 `Painter.help()` 注册「!」热点，`text_width()` 用于「标签 + 图标」排版 |
+| `ui_qt/` | **默认界面（Qt）**：`qt_theme`（三套皮肤 + QSS）、`qt_widgets`（卡片/设置行/开关/分段/步进器/下拉/导航/Toast）、`qt_backdrop`（壁纸模糊）、`qt_extra`（浮点步进器 / 实时响度表 / EQ 推子与曲线）、`qt_pages`（五页）、`qt_win`（主窗口） |
+| `presets.py` | 两套界面共享的纯数据：版本号、音量均衡预设、EQ 预设、频段标签。改预设只改这里 |
 | `theme.py` | 主题：亚克力底（抓桌面→高斯模糊→铺底色）、跟随系统深/浅色、DWM 标题栏着色、DPI 感知 |
 
 ### 基础设施
@@ -140,12 +142,23 @@ WASAPI 补静音就是那声轻微「刺啦」。
 
 ---
 
-## 5. 界面五页（侧栏 + 全自绘画布）
+## 5. 界面五页（Qt，v1.10.0 起）
 
-侧栏结构（v1.9.3 起与「自动化更新器」对齐）：品牌块（图标 + 名称 + 版本）→ 分隔线 →
-导航项（`ui_kit.icon` 线描图标 + 文字，选中 = `nav_active` 圆角底 + 左侧 3px accent 竖条，
-悬停 = 单独一层 `nav_hover` 底）→ 底部运行状态 + 主题快捷切换（点一下循环 auto/light/dark）。
-`NAV` 必须保持 `(key, label)` 二元组：`_audit_buttons.py` 等自检脚本按二元组解包。
+**默认界面是 Qt**（`ui_main._run_qt`），组件库与「自动化更新器」同源。窗口结构：
+`FramelessWindowHint` + `WA_TranslucentBackground`，226px 侧栏（品牌块 + `NavButton` +
+运行状态 + 主题快捷切换）、46px 标题行（页面名 + 三个 `WinBtn`）、`QStackedWidget` 五页。
+拖动 / 双击最大化 / 贴边 / 缩放全部交给 Qt 的原生窗口行为。
+
+页面基类 `Page` 提供三件事：`sync(st)`（250ms 状态刷新）、`sync_from_config()`
+（外部改了配置后重设控件）、`refresh_theme()`（换主题后重刷 tint 过的文字与自绘控件）。
+每页布局是「`SettingGroup` 小标题 + 若干 `SettingRow`」，两列参数用 `_two()` 并排，
+并强制两卡同高。
+
+Tk 版仍在（`TK_UI=1` 可回退，Qt 启动异常时也会自动降级）。Tk 侧栏结构（v1.9.3 起与
+「自动化更新器」对齐）：品牌块（图标 + 名称 + 版本）→ 分隔线 → 导航项（`ui_kit.icon`
+线描图标 + 文字，选中 = `nav_active` 圆角底 + 左侧 3px accent 竖条）→ 底部运行状态 +
+主题快捷切换。`NAV` 必须保持 `(key, label)` 二元组：`_audit_buttons.py` 等自检脚本按
+二元组解包。
 
 1. **响度均衡**：处理方式（自动电平 / 仅限制）、目标响度与范围、最大提升/衰减、限幅上限、
    处理前降低、直通、启用开关；顶部实时响度表。
@@ -642,3 +655,41 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - **侧栏悬停**：`_nav_hover` 在导航项之前创建，天然压在文字下面；**不要 `tag_raise`**。
 - 回归：新增 `verify_chrome.py`（16 项：客户区 == 窗口、命中测试、尺寸不漂）；
   `_ui_audit` 940x790 与 900x760 均 0 越界（阴影图打 `shadow` 标记，不计入越界）。
+
+## v1.10.0：界面迁移到 PySide6（与更新器共用组件库）
+
+### 怎么搬的
+- 更新器的 `theme.py` / `widgets.py` / `backdrop.py` 复制到 `ui_qt/`，改名
+  `qt_theme` / `qt_widgets` / `qt_backdrop` —— **不能沿用原名**：项目根目录已有 Tk 版
+  `theme.py`，同名模块会让 `import theme` 随机拿到其中一个。包内一律相对导入
+  （`from .qt_theme import ...`），入口只有 `ui_main` 与 `_shot_qt.py` 从包外引入。
+- `qt_widgets` 里只去掉了对更新器 `core` 的依赖（`INSTALL_MODE_LABELS/SHORT` 两个
+  常量，音频用不到程序行），其余原样保留，方便以后把上游的控件改进同步回来。
+- 版本号与预设表抽到 `presets.py`：两套界面读同一份，避免「预设改一处漏一处」。
+
+### 给步进器加的三个钩子
+`NumberStepper` 内部按整数存值、绘制时写死 `f"{self._value}{self._suffix}"`。
+浮点参数（目标响度 −18.0、限幅 −1.0 dBTP…）要复用它的绘制，就得有钩子。现在它暴露
+`_text()` / `_edit_text()` / `_parse()` 三个可覆写方法，`FloatStepper` 只覆盖这三个、
+用 `scale` 放大存放，绘制代码一行没复制。
+
+### 三个布局坑
+1. **QScrollArea 的 stretch 不能给 0**：`outer.addWidget(area, 0)` 时内容少的页面
+   （关于页）会被垂直居中，顶部空一大片。必须 `1`。
+2. **`addStretch` 要加在 `_build()` 之后**：加在基类构造里，后面 `addWidget` 的卡片
+   全排在 stretch 下面，等于把内容推到中间。
+3. **两列卡片不会自动等高**：`SettingRow` 默认垂直 `Fixed`，说明文字行数不同就一高一矮。
+   `_two()` 里改成 `Preferred`，让 `QBoxLayout` 按较高的那张拉齐。
+
+### 自绘控件的调色板字段
+音频这套 `Palette` 里没有 `on_accent`，对应字段是 `accent_on`；`surface()` 已经返回
+`QColor`，不要再套 `qc()`。图标码点补了 `volume E767 / eq E9E9 / mute E74F / audio E8D6`
+（Fluent Icons 与 MDL2 都有）；`palette` 那个码点在部分系统上显示成一条竖线，关于页改用
+`moon`。
+
+### 回归
+- 新增 `verify_qt_ui.py`：44 项，覆盖五页构建、开关/预设/推子/下拉/名单的配置写入、
+  预设自动落「自定义」、假状态喂给 `sync()` 不抛异常、关窗保存尺寸。
+- 引擎与 Tk 侧：`verify_engine` / `verify_eq`(46) / `verify_persist`(68) 全过；
+  `verify_preset` 单跑全过。
+- 打包：spec 里显式列出 `ui_qt.*` 子模块，并 **关闭 UPX**（压缩过的 Qt DLL 偶发加载失败）。

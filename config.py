@@ -138,6 +138,9 @@ DEFAULTS = {
     "start_minimized": False,
     # 外观：auto = 跟随系统「应用模式」；light / dark = 手动固定
     "ui_theme": "auto",
+    # 配色皮肤（Qt 界面）：acrylic 亚克力 / monet 莫奈 / miuix 澎湃。
+    # 与 ui_theme（明暗）正交：皮肤决定色板，明暗决定深浅。
+    "ui_preset": "acrylic",
     "window_size": "940x790",
 }
 
