@@ -693,3 +693,25 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 引擎与 Tk 侧：`verify_engine` / `verify_eq`(46) / `verify_persist`(68) 全过；
   `verify_preset` 单跑全过。
 - 打包：spec 里显式列出 `ui_qt.*` 子模块，并 **关闭 UPX**（压缩过的 Qt DLL 偶发加载失败）。
+
+## v1.10.1 补记：按钮高度必须跟着 QSS padding 走
+
+- **症状**：名单行「移除」按钮里的中文上下各缺一截。
+- **根因**：`QPushButton#ghost` 的 QSS 是 `padding: 8px 16px`，13px 字的行高约 18 —
+  按钮至少要 18+16=34 才放得下。代码里写死 24/28，内容区只剩 8~12px，字体被裁。
+- **规则**：**按钮高度 ≥ 字体行高 + 上下 padding + 4**。
+  - 普通动作按钮：32 高（padding 6px，内容 20px）；
+  - 小号动作（名单行）：`#sm`（11px 字 + padding 4px）+ 28 高；
+  - 自绘控件（WinBtn / NumberStepper / SegmentedControl）不受 QSS 影响，另算。
+  - 改 QSS padding 时必须同步检查所有 `setFixedHeight`。
+- `_probe_qt.py` 会遍历每页按钮，按 `QFontMetrics.height()+14` 报出「高度不足」，
+  改完跑一遍应当是 0。
+
+## v1.10.1 补记：窗口基准与 EQ 推子区
+
+- 最小尺寸 1060×700（原 940×680 是从 Tk 版抄的，Qt 控件内边距更大，同样宽度会挤）。
+  `_saved_size()` 遇到低于新下限的值一律换成默认，避免继承 Tk 时代的 940×790。
+- EQ 的曲线与推子放进 `band` 容器（`setMaximumWidth(700)` + 两侧 stretch 居中）。
+  不限宽的话 1220 窗口下每根推子间隔 92px、本体 42px，看着像散落的一排线。
+- 曲线节点的 x 用 `(i + 0.5) * 宽度/10`，与推子所在格子的中心对齐；曲线左右不留内边距，
+  否则差 5px 能看出来歪。

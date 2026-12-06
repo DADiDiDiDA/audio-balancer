@@ -193,11 +193,11 @@ def main():
           win.side_status.text())
 
     print("\n== 8) 尺寸与退出 ==")
-    win.resize(1000, 700)
+    win.resize(1120, 760)
     app.processEvents()
     win.close()
     app.processEvents()
-    check("关窗保存窗口尺寸", cfg.get("window_size") == "1000x700",
+    check("关窗保存窗口尺寸", cfg.get("window_size") == "1120x760",
           cfg.get("window_size"))
 
     print()

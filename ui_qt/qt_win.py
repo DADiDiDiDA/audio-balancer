@@ -144,8 +144,11 @@ class MainWindow(QWidget):
 
         screen = QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else None
-        self._min_w = min(940, max(760, int(avail.width() * 0.9))) if avail else 940
-        self._min_h = min(680, max(520, int(avail.height() * 0.86))) if avail else 680
+        # 最小尺寸按「两列参数卡各留 400px」反推：226 侧栏 + 44 边距 + 2×400 + 10 间距
+        # ≈ 1080，宽屏上允许多一点。原来是 940，是从 Tk 版抄来的，Qt 的控件内边距更大，
+        # 同样的宽度会明显拥挤。
+        self._min_w = min(1060, max(900, int(avail.width() * 0.9))) if avail else 1060
+        self._min_h = min(700, max(560, int(avail.height() * 0.86))) if avail else 700
         self.setMinimumSize(self._min_w, self._min_h)
         w, h = self._saved_size()
         self.resize(w, h)
@@ -602,13 +605,22 @@ class MainWindow(QWidget):
             w, h = raw.lower().split("x")
             w, h = int(w), int(h)
             if 600 <= w <= 6000 and 400 <= h <= 4000:
-                return max(self._min_w, w), max(self._min_h, h)
+                # 低于新最小尺寸的值只可能来自 Tk 版（900x760 / 940x790）：
+                # 那是它自己的下限，对 Qt 版偏窄，直接用默认尺寸，不硬拉。
+                if w < self._min_w or h < self._min_h:
+                    return self._default_size()
+                return w, h
         except Exception:
             pass
+        return self._default_size()
+
+    def _default_size(self) -> tuple[int, int]:
         screen = QGuiApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else None
-        w = min(1120, int(avail.width() * 0.78)) if avail else 1080
-        h = min(820, int(avail.height() * 0.84)) if avail else 780
+        # 高度按「可用区 - 56」算：0.88 的系数在 864 高的屏上只有 730，
+        # 设备页（约 800）得一路滚。留 56px 已经够露出窗口边缘和任务栏。
+        w = min(1220, int(avail.width() * 0.86)) if avail else 1180
+        h = min(868, max(700, avail.height() - 56)) if avail else 820
         return max(self._min_w, w), max(self._min_h, h)
 
     def _save_size(self) -> None:

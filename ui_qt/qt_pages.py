@@ -112,7 +112,7 @@ class ListRow(QWidget):
         self._sel = False
         self._hover = False
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(36)
+        self.setFixedHeight(34)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 0, 8, 0)
         lay.setSpacing(10)
@@ -127,9 +127,11 @@ class ListRow(QWidget):
         lay.addWidget(self.pct_lbl, 0)
 
         self.del_btn = QPushButton("移除")
-        self.del_btn.setObjectName("ghost")
+        # 小号样式：#sm 自带 11px 字与 4px 上下内边距，26 高刚好。
+        # 用 #ghost + 24 高会把中文上下切掉（用户截图里的那一整列）。
+        self.del_btn.setObjectName("sm")
         self.del_btn.setCursor(Qt.PointingHandCursor)
-        self.del_btn.setFixedSize(54, 24)
+        self.del_btn.setFixedSize(52, 28)
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(11)
         self.del_btn.setFont(f)
@@ -200,7 +202,7 @@ class Page(QWidget):
     def head(self, desc: str, right: QWidget | None = None) -> QWidget:
         box = QWidget()
         h = QHBoxLayout(box)
-        h.setContentsMargins(2, 0, 2, 2)
+        h.setContentsMargins(2, 0, 2, 6)
         h.setSpacing(10)
         h.addWidget(_lbl(desc, 12, "text_muted", wrap=True), 1)
         if right is not None:
@@ -328,7 +330,7 @@ class LoudnessPage(Page):
         self.tg_enabled = ToggleSwitch(_b(self.cfg.get("enabled", True)))
         self.tg_enabled.toggled.connect(self._on_enabled)
         self.row("volume", "启用响度均衡",
-                 "关掉后不做任何电平调整，只按音量 / 直通处理；自动静音不受影响。",
+                 "关掉后不做电平调整；自动静音不受影响。",
                  self.tg_enabled)
 
         self.seg_mode = SegmentedControl(
@@ -337,8 +339,7 @@ class LoudnessPage(Page):
         self.seg_mode.changed.connect(self._on_mode)
         self.row_mode = self.row(
             "settings", "处理方式",
-            "自动电平：低于范围就提上来、高于范围就压下去；"
-            "仅限制：只压超过目标的部分，安静内容原样通过（不放大底噪）。",
+            "自动电平：低了提、高了压；仅限制：只压超过目标的部分，安静内容原样通过。",
             self.seg_mode)
 
         # 目标
@@ -349,7 +350,7 @@ class LoudnessPage(Page):
         self.st_target.fChanged.connect(self._on_target)
         self.row_target = self.row(
             "funnel", "目标响度",
-            "希望听到的平均响度。−18 LUFS ≈ 常见视频的正常音量；数字越小越响。",
+            "希望听到的平均响度。−18 LUFS ≈ 常见视频音量；数值越小越响。",
             self.st_target)
         self.st_range = FloatStepper(
             _f(self.cfg.get("target_range_db"), 3), 0, 8, 0.5, " dB", 132,
@@ -357,7 +358,7 @@ class LoudnessPage(Page):
         self.st_range.fChanged.connect(self._on_range)
         self.row_range = self.row(
             "settings", "目标范围",
-            "允许的偏差带。落在这个范围内就不动手，避免一直微调带来的「呼吸感」。",
+            "落在这个范围内就不动手，避免一直微调带来的呼吸感。",
             self.st_range)
         self.add(_two(self.row_target, self.row_range))
 
@@ -368,7 +369,7 @@ class LoudnessPage(Page):
             fmt=lambda v: "−%.0f dB" % v)
         self.st_att.fChanged.connect(lambda v: self._on_num("max_attenuation_db", v))
         row_att = self.row("chevron_down", "最大衰减",
-                           "最多把响的部分压下去多少 dB。小一点更保动态，大一点更平。",
+                           "最多压下去多少 dB。小一点更保动态，大一点更平。",
                            self.st_att)
         self.st_boost = FloatStepper(
             _f(self.cfg.get("max_boost_db"), 12), 0, 24, 1, " dB", 132,
@@ -376,8 +377,7 @@ class LoudnessPage(Page):
         self.st_boost.fChanged.connect(lambda v: self._on_num("max_boost_db", v))
         self.row_boost = self.row(
             "chevron_up", "最大提升",
-            "最多把安静的部分提上来多少 dB。提得越多底噪也一起被放大；"
-            "比目标低 34 dB 以上不再提升（护底噪拐点）。", self.st_boost)
+            "最多提上来多少 dB；提得越多底噪也一起被放大（低于目标 34 dB 不再提升）。", self.st_boost)
         self.add(_two(row_att, self.row_boost))
 
         self.st_ceiling = FloatStepper(
@@ -386,21 +386,21 @@ class LoudnessPage(Page):
         self.st_ceiling.fChanged.connect(lambda v: self._on_num("limiter_ceiling_db", v))
         row_cei = self.row(
             "stop", "限幅上限",
-            "输出的绝对上限，按真峰值算（检查采样点之间）。留 −1 dB 是给 AAC/MP3 重编码的余量。",
+            "输出峰值的绝对天花板（真峰值）。留 −1 dB 给重编码余量。",
             self.st_ceiling)
         self.st_pre = FloatStepper(
             _f(self.cfg.get("pre_gain_db"), 0), -24, 0, 1, " dB", 132,
             fmt=lambda v: "%+.0f dB" % v)
         self.st_pre.fChanged.connect(lambda v: self._on_num("pre_gain_db", v))
         row_pre = self.row("chevron_down", "处理前降低",
-                           "整体先降这么多再处理：等于把音量基准放低，同时给限幅器留更多余量。",
+                           "先整体降这么多再处理，等于给限幅器留更多余量。",
                            self.st_pre)
         self.add(_two(row_cei, row_pre))
 
         self.tg_pass = ToggleSwitch(_b(self.cfg.get("passthrough", False)))
         self.tg_pass.toggled.connect(self._on_pass)
         self.row("restore", "直通",
-                 "跳过响度均衡、原样送出（处理前降低与系统音量仍生效）。",
+                 "跳过响度均衡原样送出（系统音量仍生效）。",
                  self.tg_pass)
 
     # ---------- 回调 ----------
@@ -454,11 +454,10 @@ class LoudnessPage(Page):
             w.setEnabled(on and not pas)
         self.st_boost.setEnabled(on and not pas and auto)
         self.row_boost.set_desc(
-            "最多把安静的部分提上来多少 dB。提得越多底噪也一起被放大；"
-            "比目标低 34 dB 以上不再提升（护底噪拐点）。"
+            "最多提上来多少 dB；提得越多底噪也一起被放大（低于目标 34 dB 不再提升）。"
             + ("" if auto else "（仅自动电平模式生效）"))
         self.row_range.set_desc(
-            "允许的偏差带。落在这个范围内就不动手，避免一直微调带来的「呼吸感」。"
+            "落在这个范围内就不动手，避免一直微调带来的呼吸感。"
             + ("" if auto else "（仅自动电平模式生效）"))
 
     # ---------- 同步 ----------
@@ -587,10 +586,18 @@ class EqPage(Page):
         self.group("频段增益")
         c2 = Card(padding=16)
         self.curve = EQCurve(self._gains())
-        c2.lay.addWidget(self.curve)
+
+        # 推子区限宽并居中：10 根 × 56 = 560。不限宽的话，1220 窗口下
+        # 每根间隔 92px、本体只有 42px，看着像散落的一排线。
+        band = QWidget()
+        band.setMaximumWidth(700)
+        bv = QVBoxLayout(band)
+        bv.setContentsMargins(0, 0, 0, 0)
+        bv.setSpacing(4)
+        bv.addWidget(self.curve)
 
         faders = QHBoxLayout()
-        faders.setContentsMargins(0, 6, 0, 0)
+        faders.setContentsMargins(0, 0, 0, 0)
         faders.setSpacing(2)
         self.faders: list[VerticalFader] = []
         self.val_labels: list[QLabel] = []
@@ -601,13 +608,19 @@ class EqPage(Page):
             f = VerticalFader(self._gains()[i], name)
             f.valueChanged.connect(lambda v, k=i: self._on_fader(k, v))
             col.addWidget(f, 0, Qt.AlignHCenter)
-            vl = _lbl("", 10, "text_dim")
+            vl = _lbl("", 11, "text_dim")
             vl.setAlignment(Qt.AlignCenter)
             col.addWidget(vl)
             faders.addLayout(col, 1)
             self.faders.append(f)
             self.val_labels.append(vl)
-        c2.lay.addLayout(faders)
+        bv.addLayout(faders)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addStretch(1)
+        row.addWidget(band, 0)
+        row.addStretch(1)
+        c2.lay.addLayout(row)
         self.v.addWidget(c2)
 
         self.note = _lbl("", 11, "text_muted", wrap=True)
@@ -767,7 +780,7 @@ class MutePage(Page):
         btn_reset = QPushButton("恢复默认名单")
         btn_reset.setObjectName("ghost")
         btn_reset.setCursor(Qt.PointingHandCursor)
-        btn_reset.setFixedHeight(28)
+        btn_reset.setFixedHeight(32)
         btn_reset.clicked.connect(self._reset_games)
         head.addWidget(btn_reset, 0)
         card.lay.addLayout(head)
@@ -775,7 +788,7 @@ class MutePage(Page):
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.NoFrame)
-        area.setFixedHeight(228)
+        area.setFixedHeight(216)
         inner = QWidget()
         self.list_lay = QVBoxLayout(inner)
         self.list_lay.setContentsMargins(0, 0, 0, 0)
@@ -797,7 +810,7 @@ class MutePage(Page):
         btn_def = QPushButton("用默认值")
         btn_def.setObjectName("ghost")
         btn_def.setCursor(Qt.PointingHandCursor)
-        btn_def.setFixedHeight(28)
+        btn_def.setFixedHeight(32)
         btn_def.clicked.connect(self._reset_pick)
         ph.addWidget(btn_def, 0)
         self.pick_card.lay.addLayout(ph)
@@ -1038,11 +1051,11 @@ class DevicePage(Page):
         ah.setSpacing(6)
         b_scan = QPushButton("重新扫描")
         b_scan.setObjectName("ghost")
-        b_scan.setFixedHeight(28)
+        b_scan.setFixedHeight(32)
         b_scan.clicked.connect(self._rescan)
         ah.addWidget(b_scan, 0)
         b_apply = QPushButton("应用并重连")
-        b_apply.setFixedHeight(28)
+        b_apply.setFixedHeight(32)
         b_apply.clicked.connect(self._apply)
         ah.addWidget(b_apply, 0)
         self.v.addWidget(self.head(
@@ -1051,16 +1064,16 @@ class DevicePage(Page):
 
         self.group("设备")
         self.cb_in = ThemedCombo([("", "自动（跟随系统）")],
-                                 str(self.cfg.get("input_device", "") or ""), width=330)
+                                 str(self.cfg.get("input_device", "") or ""), width=380)
         self.row_in = self.row(
             "funnel", "监听输入",
-            "从哪里采集声音。一般是 CABLE：系统默认输出指向它，所有程序都会经过它。",
+            "从哪里采集声音。一般选 CABLE：系统默认输出指向它，所有程序都会经过它。",
             self.cb_in)
         self.cb_out = ThemedCombo([("", "自动（跟随系统）")],
-                                  str(self.cfg.get("output_device", "") or ""), width=330)
+                                  str(self.cfg.get("output_device", "") or ""), width=380)
         self.row_out = self.row(
             "restore", "输出设备",
-            "处理完送到哪个设备，通常是你的耳机 / 音箱。", self.cb_out)
+            "处理完送到哪个设备，通常是耳机 / 音箱。", self.cb_out)
 
         self.st_block = FloatStepper(
             _f(self.cfg.get("block_ms"), 15), 10, 100, 1, " ms", 132, scale=1,
@@ -1068,7 +1081,7 @@ class DevicePage(Page):
         self.st_block.fChanged.connect(self._on_block)
         self.row_block = self.row(
             "timer", "缓冲",
-            "每块处理的时长：越小延迟越低，但越依赖设备缓冲去挡线程抖动。11–15 ms 兼顾跟手和稳定。",
+            "每块处理的时长：越小延迟越低，但越依赖设备缓冲。11–15 ms 兼顾跟手与稳定。",
             self.st_block)
         self.lat_lbl = _lbl("", 11, "text_muted")
         self.actual_lbl = _lbl("", 11, "text_muted")
@@ -1084,26 +1097,24 @@ class DevicePage(Page):
         self.tg_follow = ToggleSwitch(_b(self.cfg.get("auto_follow_default", True)))
         self.tg_follow.toggled.connect(lambda v: self._set("auto_follow_default", bool(v)))
         self.row("settings", "自动接管系统默认输出",
-                 "你在系统里把默认输出点到耳机时，本程序自动把耳机设为输出设备，"
-                 "再把系统默认改回虚拟声卡——声音不断，下次换耳机再点一下就行。",
+                 "系统里把默认输出点成耳机时，自动把它设为输出设备，再把系统默认改回虚拟声卡。",
                  self.tg_follow)
 
         self.tg_rdp = ToggleSwitch(_b(self.cfg.get("rdp_takeover", False)))
         self.tg_rdp.toggled.connect(lambda v: self._set("rdp_takeover", bool(v)))
-        self.row("cloud", "在远程桌面中接管",
-                 "关闭（默认）：远程桌面里完全不碰声音——不处理响度、不改默认输出。"
-                 "打开：远程桌面里也像本机一样接管（需要把默认输出改成 CABLE）。",
-                 self.tg_rdp)
         self.default_lbl = _lbl("系统默认输出：—", 11, "text_muted")
-        self.v.addWidget(self.default_lbl)
+        # 附在接管卡内部：说明「现在系统默认指到哪」，和这组开关是一件事。
+        # 原来单独一行悬在两张卡之间，看着像没归属的碎片。
+        self.row("cloud", "在远程桌面中接管",
+                 "关闭（默认）：远程桌面里不处理声音、不改默认输出；打开：也像本机一样接管。",
+                 self.tg_rdp, content=self.default_lbl)
 
         # 系统音量
         self.group("系统音量")
         self.tg_winvol = ToggleSwitch(_b(self.cfg.get("use_windows_volume", True)))
         self.tg_winvol.toggled.connect(self._on_winvol)
         self.row("volume", "用 Windows 音量滑块控制声音大小",
-                 "引擎只读系统音量里「CABLE In 16ch」的滑块当输出增益，绝不修改你的滑块；"
-                 "关掉则完全按内部增益输出。", self.tg_winvol)
+                 "引擎只读 CABLE In 16ch 的滑块当输出增益，不会改你的滑块；关掉则按内部增益输出。", self.tg_winvol)
 
         self.st_ref = FloatStepper(
             _f(self.cfg.get("winvol_ref"), 0.20) * 100, 5, 60, 1, "%", 132, scale=1,

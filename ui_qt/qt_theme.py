@@ -80,7 +80,7 @@ ACRYLIC_DARK = Palette(
 ACRYLIC_LIGHT = Palette(
     id="acrylic", label="亚克力", dark=False,
     bg="#F4F6FA", card="#FCFDFF", card_alt="#FCFDFF", sidebar="#FBFCFE",
-    border="#0D1B2A", text="#14181F", text_dim="#49515F", text_muted="#6B7381",
+    border="#0D1B2A", text="#14181F", text_dim="#3A424E", text_muted="#565E6C",
     accent="#2F6BFF", accent_hover="#1E5AF0", accent_on="#FFFFFF",
     accent_soft="#2F6BFF", success="#12996A", warning="#C77C10", danger="#D8453A",
     radius_card=14, radius_btn=9, radius_chip=9,
@@ -100,7 +100,7 @@ MONET_DARK = Palette(
 MONET_LIGHT = Palette(
     id="monet", label="莫奈", dark=False,
     bg="#FDF7FF", card="#FEFBFF", card_alt="#F3EDF7", sidebar="#F7F1FB",
-    border="#79747E", text="#1D1B20", text_dim="#443F49", text_muted="#605A64",
+    border="#79747E", text="#1D1B20", text_dim="#37323B", text_muted="#514B55",
     accent="#6750A4", accent_hover="#7B62BD", accent_on="#FFFFFF",
     accent_soft="#E8DEF8", success="#2E7D46", warning="#8A6100", danger="#B3261E",
     radius_card=26, radius_btn=22, radius_chip=18,
@@ -120,7 +120,7 @@ MIUIX_DARK = Palette(
 MIUIX_LIGHT = Palette(
     id="miuix", label="Miuix", dark=False,
     bg="#F0F0F5", card="#FCFCFD", card_alt="#F5F5F8", sidebar="#F6F6F9",
-    border="#000000", text="#0D0D0F", text_dim="#54545C", text_muted="#6C6C75",
+    border="#000000", text="#0D0D0F", text_dim="#43434B", text_muted="#55555E",
     accent="#0B6CFF", accent_hover="#0A5FD8", accent_on="#FFFFFF",
     accent_soft="#0B6CFF", success="#15A854", warning="#C77A00", danger="#E23B2E",
     radius_card=20, radius_btn=16, radius_chip=14,
@@ -252,7 +252,9 @@ def build_qss(p: Palette) -> str:
     QPushButton {{
         background: transparent;
         border: none;
-        padding: 7px 14px;
+        /* 上下 6px：13px 字行高约 18，按钮 32 高时正好留 7px 呼吸。
+           原来是 7px，配 28 高的按钮会把中文上下切掉（实测「移除」整行缺笔画）。 */
+        padding: 6px 14px;
         border-radius: {_px_radius(btn_radius(p))};
         color: {p.text};
         font-size: 13px;
@@ -265,7 +267,7 @@ def build_qss(p: Palette) -> str:
         background: {p.accent};
         color: {p.accent_on};
         font-weight: 600;
-        padding: 9px 18px;
+        padding: 7px 18px;
     }}
     QPushButton#primary:hover {{ background: {p.accent_hover}; }}
     QPushButton#primary:disabled {{ background: {rgba(p.text, 0.09)}; color: {p.text_muted}; }}
@@ -300,9 +302,18 @@ def build_qss(p: Palette) -> str:
 
     QPushButton#ghost {{
         background: {rgba(p.text, 0.055)};
-        padding: 8px 16px;
+        padding: 6px 16px;
     }}
     QPushButton#ghost:hover {{ background: {rgba(p.text, 0.10)}; }}
+
+    /* 小号动作（名单行里的「移除」）：11px 字 + 4px 上下内边距，26 高放得下。
+       别再用 #ghost 硬压高度 —— 13px 字在 24 高里必然被裁。 */
+    QPushButton#sm {{
+        background: {rgba(p.text, 0.06)};
+        padding: 4px 10px;
+        font-size: 11px;
+    }}
+    QPushButton#sm:hover {{ background: {rgba(p.text, 0.11)}; }}
 
     QPushButton#danger {{
         background: {rgba(p.danger, 0.16)};

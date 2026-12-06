@@ -81,7 +81,7 @@ class LevelMeter(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(104)
+        self.setFixedHeight(96)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._lufs = None
         self._gain = None
@@ -181,11 +181,11 @@ class LevelMeter(QWidget):
                  "err": p.danger}.get(kind, p.text_muted)
         painter.setPen(QPen(qc(color)))
         painter.setFont(_font(11))
-        painter.drawText(QRectF(r.right() - gw, r.top() + 62, gw, 18),
-                         Qt.AlignRight | Qt.AlignVCenter, "● " + label)
-        painter.setPen(QPen(qc(p.text_muted)))
-        painter.drawText(QRectF(r.right() - gw, r.top() + 80, gw, 18),
-                         Qt.AlignRight | Qt.AlignVCenter, self._mode)
+        # 状态与模式并成一行：原来三行堆在右侧（增益 / 状态 / 模式），
+        # 在 1220 宽的窗口里显得碎。
+        painter.drawText(QRectF(r.right() - gw, r.top() + 64, gw, 18),
+                         Qt.AlignRight | Qt.AlignVCenter,
+                         f"● {label} · {self._mode}")
         painter.end()
 
 
@@ -296,7 +296,7 @@ class VerticalFader(QWidget):
         painter.drawPath(knob)
 
         # 频段名
-        painter.setFont(_font(10 if len(self._label) <= 3 else 9))
+        painter.setFont(_font(11 if len(self._label) <= 3 else 10))
         painter.setPen(QPen(qc(p.text_dim)))
         painter.drawText(QRectF(self.rect().left(), self.rect().bottom() - 16,
                                 self.width(), 16), Qt.AlignCenter, self._label)
@@ -309,7 +309,7 @@ class EQCurve(QWidget):
     def __init__(self, gains=None, parent=None):
         super().__init__(parent)
         self._g = list(gains or [0.0] * 10)
-        self.setFixedHeight(72)
+        self.setFixedHeight(78)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def set_gains(self, gains) -> None:
@@ -323,7 +323,9 @@ class EQCurve(QWidget):
         p = THEME.p
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(6, 6, -6, -6)
+        # 左右不加内边距：这样 step = 宽度/10，点正好落在每格中心，
+        # 与下面推子的中线严丝合缝（留了边距就差 5px，能看出来歪）。
+        r = QRectF(self.rect()).adjusted(0, 8, 0, -8)
         mid = r.center().y()
 
         # 网格
@@ -335,15 +337,17 @@ class EQCurve(QWidget):
         painter.drawLine(QPointF(r.left(), mid), QPointF(r.right(), mid))
 
         n = len(self._g)
-        step = r.width() / max(1, n - 1)
-        pts = [QPointF(r.left() + i * step,
+        # 点落在「每格中心」而不是平均分两端：下面十根推子也是按格子等分的，
+        # 这样曲线上的点正对推子中线，看起来是一体的。
+        step = r.width() / max(1, n)
+        pts = [QPointF(r.left() + (i + 0.5) * step,
                        mid - self._g[i] / EQ_LIMIT * (r.height() / 2)) for i in range(n)]
 
         # 折线下面的淡填充
-        area = QPainterPath(QPointF(r.left(), mid))
+        area = QPainterPath(QPointF(pts[0].x(), mid))
         for q in pts:
             area.lineTo(q)
-        area.lineTo(QPointF(r.right(), mid))
+        area.lineTo(QPointF(pts[-1].x(), mid))
         area.closeSubpath()
         painter.fillPath(area, qc(p.accent, 0.10))
 
@@ -351,7 +355,7 @@ class EQCurve(QWidget):
         path = QPainterPath(pts[0])
         for q in pts[1:]:
             path.lineTo(q)
-        painter.setPen(QPen(qc(p.accent), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setPen(QPen(qc(p.accent), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPath(path)
 
         # 节点
