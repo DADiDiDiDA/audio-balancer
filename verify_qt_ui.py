@@ -264,6 +264,41 @@ def main():
     check("非零推子标签带符号", eq2.bank.val_labels[2].text() == "-6.0",
           eq2.bank.val_labels[2].text())
 
+    print("\n== 11) 窗口按钮：图标用图形画、状态跟着窗口走 ==")
+    from PySide6.QtGui import QColor
+
+    def ink(btn):
+        """数一下按钮上「画了东西」的像素：以左上角底色为基准，数明显偏离它的点。
+
+        窗口按钮图标是几何图形画的（不再用图标字体），有笔迹说明 paintEvent
+        真的画到了；整块同色则说明画空了。
+        """
+        img = btn.grab().toImage()
+        base = QColor(img.pixel(1, 1))
+        bl = (base.red() + base.green() + base.blue()) / 3
+        n = 0
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = QColor(img.pixel(x, y))
+                if abs((c.red() + c.green() + c.blue()) / 3 - bl) > 25:
+                    n += 1
+        return n
+
+    n_min, n_max, n_close = ink(win.btn_min), ink(win.btn_max), ink(win.btn_close)
+    check("最小化有笔迹", n_min >= 8, n_min)
+    check("最大化有笔迹", n_max >= 20, n_max)
+    check("关闭有笔迹", n_close >= 15, n_close)
+    check("三个按钮图标不是空白模板（关>最小化）", n_close > n_min, (n_min, n_close))
+
+    win.showMaximized()
+    for _ in range(5):
+        app.processEvents()
+    check("最大化后图标切成「还原」", win.btn_max.kind == "restore", win.btn_max.kind)
+    win.showNormal()
+    for _ in range(5):
+        app.processEvents()
+    check("还原后图标切回方框", win.btn_max.kind == "max", win.btn_max.kind)
+
     print()
     print(f"TOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")
     return 0 if FAIL == 0 else 1

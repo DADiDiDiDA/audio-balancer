@@ -26,7 +26,7 @@ import ipc
 from presets import APP_TITLE, VERSION
 from .qt_backdrop import BACKDROP
 from .qt_pages import AboutPage, DevicePage, EqPage, LoudnessPage, MutePage
-from .qt_theme import GLYPH, THEME, build_qss, glyph_font, qc, rgba, tint
+from .qt_theme import THEME, build_qss, qc, rgba, tint
 from .qt_widgets import NavButton, Toast
 
 NAV = [("loudness", "volume", "响度均衡"),
@@ -104,12 +104,34 @@ class WinBtn(QPushButton):
             else:
                 painter.fillPath(path, qc("#FFFFFF" if p.dark else "#000000", 0.10))
 
-        glyph = {"min": GLYPH["min"], "max": GLYPH["max"],
-                 "restore": GLYPH["restore"], "close": GLYPH["close"]}.get(self.kind, "")
-        color = p.accent_on if (self._hover and self.kind == "close") else p.text_dim
-        painter.setFont(glyph_font(10))
-        painter.setPen(QPen(qc(color)))
-        painter.drawText(r, Qt.AlignCenter, glyph)
+        # 三个图标都用几何图形画，不用 Segoe 图标字体：
+        # 字体里 E921 / E922 / E711 各自的笔画粗细与字面尺寸并不一致（横线偏细、
+        # 方框偏大），小字号下还会被 ClearType 染色，同一排按钮看起来有深有浅、
+        # 有蓝边。这里统一 1.15px 圆头线 + 同一个颜色，三个按钮才是一套的。
+        if self.kind == "close" and self._hover:
+            col = QColor(p.accent_on)
+        else:
+            col = QColor(p.text if self._hover else p.text_dim)
+        pen = QPen(col, 1.15)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        cx = r.center().x()
+        cy = r.center().y()
+        s = 4.2
+        if self.kind == "min":
+            painter.drawLine(QPointF(cx - s, cy + 0.6), QPointF(cx + s, cy + 0.6))
+        elif self.kind == "max":
+            painter.drawRect(QRectF(cx - s, cy - s, s * 2, s * 2))
+        elif self.kind == "restore":
+            painter.drawRect(QRectF(cx - s + 1.8, cy - s - 0.8,
+                                    s * 2 - 1.8, s * 2 - 1.8))
+            painter.drawRect(QRectF(cx - s - 0.8, cy - s + 1.8,
+                                    s * 2 - 1.8, s * 2 - 1.8))
+        elif self.kind == "close":
+            painter.drawLine(QPointF(cx - s, cy - s), QPointF(cx + s, cy + s))
+            painter.drawLine(QPointF(cx + s, cy - s), QPointF(cx - s, cy + s))
         painter.end()
 
 
@@ -434,13 +456,20 @@ class MainWindow(QWidget):
             self._bg_timer.start()
 
     # ---------------------------------------------------------------- 窗口行为
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        # 最大化 / 还原图标跟着真实窗口状态走：不只是按钮点击（双击标题栏、
+        # 系统菜单、开机直接以最大化启动都算），否则会出现「已经最大化了，
+        # 右上角还是方框」这种对不上的状态。
+        if e.type() == QEvent.WindowStateChange and hasattr(self, "btn_max"):
+            self.btn_max.set_kind("restore" if self.isMaximized() else "max")
+
     def _toggle_max(self) -> None:
         if self.isMaximized():
             self.showNormal()
-            self.btn_max.set_kind("max")
         else:
             self.showMaximized()
-            self.btn_max.set_kind("restore")
+        self.btn_max.set_kind("restore" if self.isMaximized() else "max")
 
     def eventFilter(self, obj, ev):
         t = ev.type()
