@@ -56,6 +56,70 @@ def shape(cv, x, y, w, h, r=0, fill=None, outline=None, ow=1.0):
 _width_cache = {}
 
 
+def icon(cv, x, y, name, color, size=18, width=1.6):
+    """在 (x, y)（左上角）画一个 18px 线描图标，返回图元 id 列表。
+
+    只画侧栏这几个页面要用的形状，所以直接用 canvas 图元：线宽固定 1.6、
+    圆头线帽，换主题只是换 fill，不需要按 DPI 重新出位图。
+    """
+    s = float(size)
+    u = s / 18.0
+    ids = []
+
+    def ln(x1, y1, x2, y2, w=width):
+        ids.append(cv.create_line(x + x1 * u, y + y1 * u, x + x2 * u, y + y2 * u,
+                                  fill=color, width=w, capstyle="round"))
+
+    def dot(cx, cy, r, fill=None):
+        ids.append(cv.create_oval(x + (cx - r) * u, y + (cy - r) * u,
+                                  x + (cx + r) * u, y + (cy + r) * u,
+                                  fill=fill or color, outline=""))
+
+    def box(x1, y1, x2, y2, w=width, r=2.0):
+        ids.append(cv.create_rectangle(x + x1 * u, y + y1 * u, x + x2 * u, y + y2 * u,
+                                       outline=color, width=w))
+
+    if name == "loudness":                 # 三根音量柱（和程序图标同构）
+        ln(4, 7.5, 4, 11.5, 2.4)
+        ln(9, 4, 9, 14, 2.4)
+        ln(14, 6, 14, 10, 2.4)
+    elif name == "eq":                     # 三条推子
+        ln(3, 5, 15, 5)
+        dot(11, 5, 2.1)
+        ln(3, 9, 15, 9)
+        dot(7, 9, 2.1)
+        ln(3, 13, 15, 13)
+        dot(12, 13, 2.1)
+    elif name == "mute":                   # 喇叭 + 静音叉
+        ids.append(cv.create_polygon(
+            x + 3 * u, y + 7 * u, x + 6 * u, y + 7 * u, x + 9.5 * u, y + 3.5 * u,
+            x + 9.5 * u, y + 14.5 * u, x + 6 * u, y + 11 * u, x + 3 * u, y + 11 * u,
+            fill=color, outline=""))
+        ln(12, 7, 16, 11)
+        ln(16, 7, 12, 11)
+    elif name == "device":                 # 显示器
+        box(2.5, 3.5, 15.5, 12, r=2.4)
+        ln(9, 12, 9, 15)
+        ln(5.5, 15.5, 12.5, 15.5)
+    elif name == "about":                  # 信息圆
+        ids.append(cv.create_oval(x + 2.5 * u, y + 2.5 * u, x + 15.5 * u, y + 15.5 * u,
+                                  outline=color, width=width))
+        dot(9, 6.4, 1.15)
+        ln(9, 8.8, 9, 12.4)
+    elif name == "theme":                  # 太阳（主题）
+        ids.append(cv.create_oval(x + 6.2 * u, y + 6.2 * u,
+                                  x + 11.8 * u, y + 11.8 * u,
+                                  outline=color, width=width))
+        for cx1, cy1, cx2, cy2 in ((9, 1.8, 9, 4.2), (9, 13.8, 9, 16.2),
+                                   (1.8, 9, 4.2, 9), (13.8, 9, 16.2, 9),
+                                   (3.6, 3.6, 5.2, 5.2), (12.8, 12.8, 14.4, 14.4),
+                                   (14.4, 3.6, 12.8, 5.2), (5.2, 12.8, 3.6, 14.4)):
+            ln(cx1, cy1, cx2, cy2, 1.3)
+    else:                                  # 兜底：一个圆点，宁可丑也别空着
+        dot(9, 9, 2.4)
+    return ids
+
+
 def text_width(s, size=10, bold=False):
     """量一段文字的像素宽度（排「标签 + 小图标」时要用）。"""
     key = (s, size, bold)
@@ -440,19 +504,36 @@ class Painter:
         return self.cv.create_text(x, y, text=s, font=f, anchor=anchor,
                                    fill=color or self.pal["text"], **kw)
 
-    def card(self, x, y, w, h, r=16, fill=None, outline=None):
+    def card(self, x, y, w, h, r=14, fill=None, outline=None, shadow=True):
+        """一张卡片：可选的柔边阴影 + 1px 描边。
+
+        阴影不是画布上的模糊（Tk 没有）：而是把「背景色往黑里压一点」铺成
+        一张偏移 3px 的圆角图垫在下面。视觉上够用，代价只是一张缓存图。
+        """
+        if shadow:
+            shade = mix(self.pal["bg"], "#0b1220", 0.36 if self._dark() else 0.06)
+            shape(self.cv, x, y + 3, w, h, r + 1, fill=shade)
         return shape(self.cv, x, y, w, h, r,
                      fill=fill or self.pal["card"], outline=outline or self.pal["line"])
 
+    def _dark(self):
+        # 调色板没有显式的深浅标记：用背景亮度判断，比额外传参稳定
+        c = self.pal["bg"].lstrip("#")
+        r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+        return (r * 299 + g * 587 + b * 114) / 1000.0 < 128
+
+    def icon(self, x, y, name, color, size=18, width=1.6):
+        return icon(self.cv, x, y, name, color, size=size, width=width)
+
     def section(self, x, y, title, note=None, right=None, tip=None):
-        self.text(x, y, title, 11, bold=True)
+        self.text(x, y, title, 12, bold=True)
         if tip:
-            self.help(x + text_width(title, 11, True) + 12, y, tip)
+            self.help(x + text_width(title, 12, True) + 12, y, tip)
         if note:
             if right:
                 self.text(right, y, note, 9, self.pal["dim"], anchor="e")
             else:
-                self.text(x, y + 19, note, 9, self.pal["sub"])
+                self.text(x, y + 20, note, 9, self.pal["sub"])
 
     def divider(self, x, y, w):
         return self.cv.create_line(x, y, x + w, y, fill=self.pal["line"])

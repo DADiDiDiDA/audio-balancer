@@ -126,6 +126,37 @@ check("自定义程序的备注被清掉", custom.lower() not in notes, notes)
 keep = DEFAULTS["mute_games"][0].lower()
 check("默认程序自己的设置保留", keep in fg and keep in notes, (fg, notes))
 
+print("== 3) 反复重绘不累积控件与回调 ==")
+# 占位提示靠 var.trace_add 实现。每次重绘都会重建 entry，如果不先解绑旧
+# trace，回调会越积越多，而且旧回调还握着已销毁的 label。
+app._goto("loudness")
+for _ in range(4):
+    root.update()
+    time.sleep(0.02)
+app._goto("mute")
+for _ in range(4):
+    root.update()
+    time.sleep(0.02)
+n1 = len(app.var_newgame.trace_info())
+emb1 = len(getattr(app.body, "_embedded", []) or [])
+for _ in range(3):
+    app._goto("loudness")
+    for _ in range(3):
+        root.update()
+        time.sleep(0.02)
+    app._goto("mute")
+    for _ in range(3):
+        root.update()
+        time.sleep(0.02)
+n2 = len(app.var_newgame.trace_info())
+emb2 = len(getattr(app.body, "_embedded", []) or [])
+check("重绘多次后变量回调数不变", n2 == n1, (n1, n2))
+check("重绘多次后内嵌控件数不变", emb2 == emb1, (emb1, emb2))
+ph_after = [w for w in (getattr(app.body, "_embedded", []) or [])
+            if getattr(w, "winfo_class", lambda: "")() == "Label"
+            and w.cget("text") == "进程名，或粘贴 exe 路径"]
+check("重绘后占位提示仍只有一个", len(ph_after) == 1, len(ph_after))
+
 print()
 root.destroy()
 if FAIL:

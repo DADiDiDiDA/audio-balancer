@@ -17,10 +17,10 @@ import sys
 FONT = "Microsoft YaHei UI"
 
 DARK = {
-    "bg": "#191c22",
-    "card": "#23272f",
-    "card2": "#2b303a",
-    "line": "#333945",
+    "bg": "#171a21",
+    "card": "#212630",
+    "card2": "#2a303b",
+    "line": "#333a47",
     "text": "#eef1f7",
     "sub": "#9aa3b2",
     "dim": "#8a93a1",          # 3.36:1 太糊（10px 提示字），提到 4.8:1（card 上）
@@ -31,15 +31,19 @@ DARK = {
     "ok": "#3ecf8e",
     "warn": "#f5a524",
     "err": "#ff6b6b",
-    "sidebar": "#1d2027",
+    "sidebar": "#1b1f26",
+    # 侧栏导航：选中项是「低饱和的 accent 底 + 左侧短竖条」，和内容区的卡片
+    # 不是同一种灰 —— 否则选中态和普通卡片糊在一起，看不出现在在哪一页。
+    "nav_active": "#28303e",
+    "nav_hover": "#232935",
 }
 
 LIGHT = {
-    "bg": "#eef1f7",
-    "card": "#ffffff",
-    "card2": "#f2f4f9",
-    "line": "#e3e7ef",
-    "text": "#1a1e26",
+    "bg": "#e9edf5",
+    "card": "#fcfdff",         # 不用纯白：整页纯白在浅色下会发飘、边界也看不出来
+    "card2": "#f1f4fa",
+    "line": "#e2e8f2",
+    "text": "#1a2230",
     "sub": "#575f6d",
     "dim": "#6b7382",          # 原来 #98a0ae 只有 2.3:1，浅色下几乎看不清
     "accent": "#2662ef",       # 原来的 #2f6bff 配白字只有 4.50:1，压线；这个 5.15:1
@@ -49,7 +53,9 @@ LIGHT = {
     "ok": "#0f9159",
     "warn": "#b45309",
     "err": "#d02f2f",
-    "sidebar": "#e6eaf2",
+    "sidebar": "#e5e9f2",
+    "nav_active": "#e3ebfd",
+    "nav_hover": "#edf1f9",
 }
 
 _cache = {}

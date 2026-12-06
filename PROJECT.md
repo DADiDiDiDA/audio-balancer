@@ -140,14 +140,23 @@ WASAPI 补静音就是那声轻微「刺啦」。
 
 ---
 
-## 5. 界面四页
+## 5. 界面五页（侧栏 + 全自绘画布）
+
+侧栏结构（v1.9.3 起与「自动化更新器」对齐）：品牌块（图标 + 名称 + 版本）→ 分隔线 →
+导航项（`ui_kit.icon` 线描图标 + 文字，选中 = `nav_active` 圆角底 + 左侧 3px accent 竖条，
+悬停 = 单独一层 `nav_hover` 底）→ 底部运行状态 + 主题快捷切换（点一下循环 auto/light/dark）。
+`NAV` 必须保持 `(key, label)` 二元组：`_audit_buttons.py` 等自检脚本按二元组解包。
 
 1. **响度均衡**：处理方式（自动电平 / 仅限制）、目标响度与范围、最大提升/衰减、限幅上限、
    处理前降低、直通、启用开关；顶部实时响度表。
-2. **自动静音**：启用开关、两条独立规则、音量与渐变时长、进程名单。
-3. **音频设备**：监听输入 / 输出设备下拉、缓冲滑块、自动接管开关、
+2. **频率均衡**：十段推子 + 曲线 + 四档预设。
+3. **自动静音**：启用开关、两条独立规则、音量与渐变时长、进程名单。
+4. **音频设备**：监听输入 / 输出设备下拉、缓冲滑块、自动接管开关、
    Windows 音量曲线（正常音量位置 / 最大增益）。
-4. **关于**：程序简介、配置文件位置、**开机自启开关**、延迟说明。
+5. **关于**：程序简介、配置文件位置、**开机自启开关**、延迟说明、外观三选一。
+
+卡片：`ui_kit.Painter.card()` 默认 14px 圆角、1px `line` 描边、偏移 3px 的柔边阴影
+（Tk 没有模糊，阴影是「背景色往黑里压一点」的同尺寸圆角图，深色 0.36 / 浅色 0.06）。
 
 ---
 
@@ -596,3 +605,21 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 回归：`verify_mute_ui_192.py`（8 项：两个占位提示、空/有值显隐、名单恢复、
   孤立键清理、默认项设置保留）；`_ui_audit` 940x790/900x760 均 0；
   其余 verify_* 全绿。
+
+## v1.9.3 补记：界面改版 + 配置未知键检查
+
+- **侧栏**：品牌块下加分隔线；导航项加 `ui_kit.icon` 线描图标（loudness / eq / mute /
+  device / about / theme 六种形状，只用 canvas 图元画，换主题只换 fill）；选中态用
+  `pal["nav_active"]` 圆角底 + 左侧 3px accent 竖条；悬停另有一层 `nav_hover` 底，
+  `_side_motion` 只 `coords` + `state` 挪那张隐藏图，**不重绘整栏**（重绘会打断正在拖的东西）。
+  底部加「主题：跟随系统」胶囊，点一下 auto → light → dark 循环（`_cycle_theme`）。
+- **卡片 / 排版**：`Painter.card()` 加 `shadow=True`（偏移 3px、半径 +1 的压黑圆角图）；
+  页面标题 20px、`Painter.section()` 标题 12px；浅色调色板：bg `#e9edf5`、
+  card `#fcfeff`（不再纯白）、line `#e2e8f2`、sidebar `#e5e9f2`；深色 bg `#171a21`、
+  card `#212630`、sidebar `#1b1f26`。
+- **配置未知键**：`Config._note_unknown()` 在 `set()` / `update()` 里检查键是否在
+  `DEFAULTS`，不在就记进 `self.unknown_keys` 并 `logging.warning`。这些键会被写进磁盘，
+  但 `load()` 不认识就丢掉 ——「改了，重启又变回去」的典型成因。`verify_persist.py`
+  第 22 节覆盖。
+- 回归：`_ui_audit.py 940x790 900x760` 全 0 越界；`_audit_buttons.py` 40 项全过；
+  `verify_eq` 46 / `verify_preset` / `verify_mute_ui_192` / `verify_rdp` / `verify_persist` 68 全过。

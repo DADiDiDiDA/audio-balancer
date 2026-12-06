@@ -404,6 +404,19 @@ for good in ("940x790", "900x760", "1600X1000", " 1280 x 800 "):
 
 M.foreground_info = lambda: ("other.exe", 424242)
 
+print("== 22) 未定义的配置键会被记下来（拼写错误不会静默丢失） ==")
+p5 = os.path.join(tempfile.mkdtemp(prefix="ab_unknown_"), "config.json")
+c5 = Config(p5)
+c5.set("loudness_preset", "movie")          # 正确键是 loud_preset
+check("拼错的键记进 unknown_keys",
+      "loudness_preset" in (getattr(c5, "unknown_keys", set()) or set()),
+      c5.unknown_keys)
+c5.set("target_lufs", -20.0)
+check("正常键不进 unknown_keys",
+      "target_lufs" not in (getattr(c5, "unknown_keys", set()) or set()))
+c5.update({"eq_gains": [0] * 10, "no_such_key": 1})
+check("update 也会记", "no_such_key" in c5.unknown_keys, c5.unknown_keys)
+
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")
 sys.exit(1 if FAIL else 0)

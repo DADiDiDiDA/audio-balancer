@@ -425,6 +425,27 @@ class Config:
         with self._lock:
             return self._data.get(key, DEFAULTS.get(key, default))
 
+    def _note_unknown(self, keys):
+        """记下写进来的、DEFAULTS 里没有的键。
+
+        这些键会被写进磁盘，但下次 load() 不认识就直接丢掉 —— 界面上看是
+        「改了，重启又变回去」。典型原因是键名打错（loud_preset / loudness_preset）。
+        不抛异常（热路径不能被一个拼写问题打断），但要留痕给自检脚本和日志抓。
+        """
+        bad = [k for k in keys if k not in DEFAULTS]
+        if not bad:
+            return
+        unknown = getattr(self, "unknown_keys", None)
+        if unknown is None:
+            unknown = self.unknown_keys = set()
+        unknown.update(bad)
+        try:
+            import logging
+            logging.getLogger("audiobalancer.config").warning(
+                "写入未定义的配置键：%s（重启后会丢失）", ", ".join(bad))
+        except Exception:
+            pass
+
     def set(self, key, value, force=False):
         """改一项：内存立即生效，磁盘写入合并到 0.4 秒后。
 
@@ -433,6 +454,7 @@ class Config:
         进程 0.2 秒前把自动选中的 C 写进磁盘 —— 基线比对会判定"磁盘更新"，
         把用户的选择丢掉，表现又是"选了新设备却还在用旧的"。
         """
+        self._note_unknown((key,))
         with self._lock:
             if key not in self._dirty_base:
                 # 记下「改之前」的值：落盘时用它判断磁盘是不是被别人抢先改了
@@ -445,6 +467,7 @@ class Config:
         self._touch()
 
     def update(self, patch, force=False):
+        self._note_unknown(tuple(patch))
         with self._lock:
             for k in patch:
                 if k not in self._dirty_base:

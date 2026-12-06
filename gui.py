@@ -26,12 +26,17 @@ from dsp import EQ_BANDS, EQ_GAIN_LIMIT, eq_band_label
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 
 SIDE_W = 192
 
 NAV = [("loudness", "响度均衡"), ("eq", "频率均衡"), ("mute", "自动静音"),
        ("device", "音频设备"), ("about", "关于")]
+
+# 侧栏图标名（ui_kit.icon 里的形状）。NAV 保持二元组：_audit_buttons.py 等
+# 自检脚本按 (key, label) 解包，别再往里塞第三个元素。
+NAV_ICON = {"loudness": "loudness", "eq": "eq", "mute": "mute",
+            "device": "device", "about": "about"}
 
 METER_LO, METER_HI = -45.0, -5.0
 
@@ -195,6 +200,9 @@ class AppWindow:
         self.eq_sliders = []
         self.eq_val_labels = []
         self.eq_desc = None
+        # 侧栏导航：命中区与悬停底（render 时重建）
+        self._nav_boxes = []
+        self._nav_hover = None
 
         root.title(APP_TITLE)
         # window_size 是纯文本配置，被改坏时（"abc" / "940" / ""）直接交给 Tk
@@ -313,6 +321,7 @@ class AppWindow:
         s = self.side
         s.bind("<Button-1>", self._side_press)
         s.bind("<Motion>", self._side_motion)
+        s.bind("<Leave>", lambda e: self._set_nav_hover(None))
         # 顶层窗口自己的位置/尺寸变化：用来重抓毛玻璃底（绑定加在最后，别覆盖别家）
         self.root.bind("<Configure>", self._on_root_configure, add="+")
         # 窗口失焦（Alt-Tab / 拖到别的窗口上松手）：丢掉"正在拖"的状态。
@@ -428,6 +437,14 @@ class AppWindow:
             self.side.configure(cursor="hand2" if hit else "")
         except Exception:
             pass
+        # 悬停高亮只对导航项生效：底部状态 / 主题按钮不铺底色
+        target = None
+        if 14 <= ev.x <= SIDE_W - 14:
+            for key, top in getattr(self, "_nav_boxes", []):
+                if top <= ev.y < top + 42 and key != self.page:
+                    target = top
+                    break
+        self._set_nav_hover(target)
 
     def _on_resize(self, ev):
         size = (ev.width, ev.height)
@@ -635,35 +652,49 @@ class AppWindow:
         cv = self.side
         cv.delete("all")
         self._side_hits = []
+        self._nav_boxes = []
+        self._nav_hover = None
         pal = self.pal
         if self._img_side is not None:
             cv.create_image(0, 0, image=self._img_side, anchor="nw")
         else:
             cv.configure(bg=pal["sidebar"])
 
-        # 与 icon.ico 同款：蓝色圆角方 + 三根白柱（比例照搬，保证标题栏/侧栏一致）
-        ui_kit.shape(cv, 24, 24, 38, 38, 9, fill=pal["accent"])
-        for bx, top, bot in ((32, 43, 55), (39, 35, 55), (46, 39, 55)):
+        # 品牌区：与 icon.ico 同款（蓝色圆角方 + 三根白柱，比例照搬，保证
+        # 标题栏 / 侧栏 / 任务栏三处图标一致）
+        ui_kit.shape(cv, 24, 22, 38, 38, 10, fill=pal["accent"])
+        for bx, top, bot in ((32, 41, 53), (39, 33, 53), (46, 37, 53)):
             ui_kit.shape(cv, bx, top, 5, bot - top, 2, fill=pal["on_accent"])
-        cv.create_text(74, 34, text=APP_TITLE, font=(FONT, 12, "bold"),
+        cv.create_text(74, 33, text=APP_TITLE, font=(FONT, 12, "bold"),
                        fill=pal["text"], anchor="w")
-        cv.create_text(74, 53, text="v" + VERSION, font=(FONT, 9),
+        cv.create_text(74, 52, text="v" + VERSION, font=(FONT, 9),
                        fill=pal["dim"], anchor="w")
+        cv.create_line(22, 80, SIDE_W - 22, 80, fill=pal["line"])
 
-        y = 92
+        # 悬停底：一条隐藏的圆角图，_side_motion 时挪到鼠标所在项
+        self._nav_hover = ui_kit.shape(cv, 14, 0, SIDE_W - 28, 42, 11,
+                                       fill=pal["nav_hover"])
+        cv.itemconfigure(self._nav_hover, state="hidden")
+
+        y = 94
         for key, label in NAV:
             active = (key == self.page)
             if active:
-                ui_kit.shape(cv, 14, y, 164, 40, 11, fill=pal["card"])
-                ui_kit.shape(cv, 14, y + 10, 3, 20, 1.5, fill=pal["accent"])
-            cv.create_text(38, y + 20, text=label, anchor="w",
+                ui_kit.shape(cv, 14, y, SIDE_W - 28, 42, 11, fill=pal["nav_active"])
+                # 左侧短竖条：比整块底色更明确地指出「现在在这一页」
+                ui_kit.shape(cv, 20, y + 13, 3, 16, 1.5, fill=pal["accent"])
+            ui_kit.icon(cv, 34, y + 12, NAV_ICON.get(key, ""),
+                        pal["accent"] if active else pal["sub"], 18, 1.6)
+            cv.create_text(62, y + 21, text=label, anchor="w",
                            font=(FONT, 11, "bold" if active else "normal"),
                            fill=pal["text"] if active else pal["sub"])
             # 事件分发会传 (x, y)，回调必须能吞掉这两个参数
-            self._side_hits.append({"box": (14, y, 178, y + 40),
+            self._side_hits.append({"box": (14, y, SIDE_W - 14, y + 42),
                                     "press": (lambda _x, _y, k=key: self._goto(k))})
-            y += 46
+            self._nav_boxes.append((key, y))
+            y += 48
 
+        # 底部：运行状态 + 主题切换（和更新器一样，主题快捷入口放侧栏底部）
         st = self.engine.status
         running = bool(st.get("running"))
         err = st.get("error")
@@ -676,19 +707,53 @@ class AppWindow:
             color, label = pal["err"], "未运行"
         else:
             color, label = pal["ok"], "运行中"
-        dy = H - 44
-        ui_kit.shape(cv, 26, dy - 4, 9, 9, 4.5, fill=color)
+        dy = H - 84
+        ui_kit.shape(cv, 26, dy - 5, 9, 9, 4.5, fill=color)
         cv.create_text(44, dy, text=label,
                        anchor="w", font=(FONT, 10), fill=pal["sub"])
 
+        mode = str(self.config.get("ui_theme", "auto") or "auto")
+        theme_txt = {"auto": "跟随系统", "light": "浅色", "dark": "深色"}.get(mode, "跟随系统")
+        ty = H - 58
+        ui_kit.shape(cv, 14, ty, SIDE_W - 28, 32, 10,
+                     fill=pal["card2"], outline=pal["line"])
+        ui_kit.icon(cv, 26, ty + 8, "theme", pal["sub"], 16, 1.5)
+        cv.create_text(50, ty + 16, text="主题：" + theme_txt, anchor="w",
+                       font=(FONT, 9), fill=pal["sub"])
+        self._side_hits.append({"box": (14, ty, SIDE_W - 14, ty + 32),
+                                "press": lambda _x, _y: self._cycle_theme()})
+
+    def _set_nav_hover(self, top):
+        """悬停高亮：只挪一张隐藏的图，不重画整栏（重画会打断正在拖的东西）。"""
+        item = getattr(self, "_nav_hover", None)
+        if item is None:
+            return
+        try:
+            if top is None:
+                self.side.itemconfigure(item, state="hidden")
+            else:
+                self.side.coords(item, 14, top)
+                self.side.itemconfigure(item, state="normal")
+                self.side.tag_raise(item)
+        except Exception:
+            pass
+
+    def _cycle_theme(self):
+        """侧栏底部的主题按钮：跟随系统 → 浅色 → 深色 → 跟随系统。"""
+        cur = str(self.config.get("ui_theme", "auto") or "auto")
+        nxt = {"auto": "light", "light": "dark", "dark": "auto"}.get(cur, "auto")
+        idx = ("auto", "light", "dark").index(nxt)
+        self._on_ui_theme(idx)
+
     def _render_footer(self, p, x, w, H):
         pal = self.pal
-        y = H - 52
-        line = p.cv.create_line(x, y - 10, x + w, y - 10, fill=pal["line"])
-        self._foot = p.cv.create_text(x, y + 16, text="", anchor="w",
+        y = H - 54
+        line = p.cv.create_line(x, y - 12, x + w, y - 12, fill=pal["line"])
+        self._foot = p.cv.create_text(x, y + 13, text="", anchor="w",
                                       font=(FONT, 9), fill=pal["sub"], tags="foot")
-        self._btn_save = p.button(x + w - 106, y - 3, 106, 34, "已保存",
-                                  self._save_now, kind="primary", size=10)
+        # 保存状态做成小胶囊：比整条大按钮轻，和卡片里的控件不抢注意力
+        self._btn_save = p.button(x + w - 92, y, 92, 28, "已保存",
+                                  self._save_now, kind="primary", size=9)
         # 分隔线和保存按钮打上 chrome 标记：内容区做越界检查时要排除它们
         try:
             p.cv.itemconfigure(line, tags="chrome")
@@ -710,7 +775,7 @@ class AppWindow:
         cfg = self.config
         auto = str(cfg.get("level_mode", "auto")).lower() != "limit"
 
-        p.text(x, y + 6, "响度均衡", 18, bold=True)
+        p.text(x, y + 4, "响度均衡", 20, bold=True)
         p.text(x, y + 34, "把声音拉进目标范围：偏小的提上来，偏大的压下去", 10, pal["sub"])
 
         # --- 当前响度 ---
@@ -849,7 +914,7 @@ class AppWindow:
         self.eq_val_labels = []
         self.eq_desc = None
 
-        p.text(x, y + 6, "频率均衡", 18, bold=True)
+        p.text(x, y + 4, "频率均衡", 20, bold=True)
         p.text(x, y + 34,
                "十段图形均衡（Hz）：只改音色，不改总音量；拖任意一段会自动启用",
                10, pal["sub"])
@@ -1022,7 +1087,7 @@ class AppWindow:
     def _page_mute(self, p, x, y, w, H):
         pal = self.pal
         cfg = self.config
-        p.text(x, y + 6, "自动静音", 18, bold=True)
+        p.text(x, y + 4, "自动静音", 20, bold=True)
         p.text(x, y + 34, "名单里的程序切到后台就静音，回到前台按设定音量恢复", 10, pal["sub"])
 
         cy = y + 62
@@ -1203,7 +1268,7 @@ class AppWindow:
     def _page_device(self, p, x, y, w, H):
         pal = self.pal
         cfg = self.config
-        p.text(x, y + 6, "音频设备", 18, bold=True)
+        p.text(x, y + 4, "音频设备", 20, bold=True)
         p.text(x, y + 34, "声音从 CABLE 虚拟声卡进来，处理后送到耳机", 10, pal["sub"])
 
         cy = y + 58
@@ -1304,7 +1369,7 @@ class AppWindow:
 
     def _page_about(self, p, x, y, w, H):
         pal = self.pal
-        p.text(x, y + 6, "关于", 18, bold=True)
+        p.text(x, y + 4, "关于", 20, bold=True)
         p.text(x, y + 34, "%s v%s" % (APP_TITLE, VERSION), 10, pal["sub"])
 
         cy = y + 62
