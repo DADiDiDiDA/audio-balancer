@@ -372,6 +372,16 @@ class EQCurve(QWidget):
             return -1
         return max(0, min(9, int((x - r.left()) / max(1.0, r.width() / 10.0))))
 
+    def _in_plot(self, pos) -> bool:
+        """只有绘图区里的按下才算「调这一段的增益」。
+
+        不加纵向判断的话，点下面那行频率刻度（31.5 / 63 …）也会命中，
+        而且 y 落在边界外会被夹成 −12 dB —— 想点标签却把一段拉到底。
+        """
+        r = self._plot()
+        return (r.left() - 1 <= pos.x() <= r.right() + 1
+                and r.top() - 6 <= pos.y() <= r.bottom() + 6)
+
     def _value_at(self, y: float) -> float:
         r = self._plot()
         v = (r.center().y() - y) / max(1.0, r.height() / 2.0) * EQ_LIMIT
@@ -379,7 +389,7 @@ class EQCurve(QWidget):
 
     # ---------- 交互 ----------
     def mousePressEvent(self, e) -> None:
-        if e.button() != Qt.LeftButton:
+        if e.button() != Qt.LeftButton or not self._in_plot(e.position()):
             return
         i = self._band_at(e.position().x())
         if i >= 0:
@@ -389,9 +399,10 @@ class EQCurve(QWidget):
             self.update()
 
     def mouseMoveEvent(self, e) -> None:
-        i = self._band_at(e.position().x())
         if self._drag >= 0:
             self.pointMoved.emit(self._drag, self._value_at(e.position().y()))
+            return
+        i = self._band_at(e.position().x()) if self._in_plot(e.position()) else -1
         if i != self._hover:
             self._hover = i
             self.update()
@@ -402,9 +413,10 @@ class EQCurve(QWidget):
             self.update()
 
     def mouseDoubleClickEvent(self, e) -> None:
-        i = self._band_at(e.position().x())
-        if i >= 0 and e.button() == Qt.LeftButton:
-            self.pointMoved.emit(i, 0.0)
+        if e.button() == Qt.LeftButton and self._in_plot(e.position()):
+            i = self._band_at(e.position().x())
+            if i >= 0:
+                self.pointMoved.emit(i, 0.0)
 
     def leaveEvent(self, e) -> None:
         self._drag = -1

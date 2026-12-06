@@ -1573,6 +1573,17 @@ class ThemedCombo(QPushButton):
         painter.end()
 
     def _open(self) -> None:
+        # 每次展开都新建弹层，旧的那个必须销毁：Qt.Popup 关闭只是隐藏，
+        # 父级是下拉本身，不 deleteLater 就会一直挂在那儿（每开一次多一批按钮，
+        # 越用越卡，关窗口前都不会回收）。
+        old = self._popup
+        self._popup = None
+        if old is not None:
+            try:
+                old.close()
+                old.deleteLater()
+            except RuntimeError:
+                pass        # 已经随父级销毁了
         self._popup = _PopupCard(self._items, self._key, self.width() + 26, self)
         self._popup.picked.connect(self._on_pick)
         self._popup.popup_at(self)

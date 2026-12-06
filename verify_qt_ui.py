@@ -192,15 +192,82 @@ def main():
     check("出错时侧栏显示链路中断", "链路中断" in win.side_status.text(),
           win.side_status.text())
 
-    print("\n== 8) 尺寸与退出 ==")
+    print("\n== 8) 边界与资源 ==")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QWidget as _QW
+
+    eqp = win.page_eq
+    eqp._on_preset("平直")
+    c = eqp.curve
+    r = c._plot()
+    # 频率刻度那一行在绘图区下面，点它不该改增益（以前会被夹成 -12 dB）
+    p_lab = QPoint(int(r.left() + 12), int(r.bottom() + 10))
+    QTest.mousePress(c, Qt.LeftButton, pos=p_lab)
+    QTest.mouseRelease(c, Qt.LeftButton, pos=p_lab)
+    check("点频率刻度不改增益", all(abs(float(v)) < 1e-6 for v in cfg.get("eq_gains")),
+          cfg.get("eq_gains"))
+    # 绘图区里按下才改
+    p_plot = QPoint(int(r.left() + 12), int(r.top() + 3))
+    QTest.mousePress(c, Qt.LeftButton, pos=p_plot)
+    QTest.mouseRelease(c, Qt.LeftButton, pos=p_plot)
+    check("点绘图区能改增益", abs(float(cfg.get("eq_gains")[0])) > 6, cfg.get("eq_gains"))
+
+    # 越界值必须夹住，不能原样写进配置
+    eqp._on_band(1, 99)
+    eqp._on_band(2, -99)
+    g = cfg.get("eq_gains")
+    check("越界写入被夹到 ±12 dB",
+          abs(float(g[1]) - 12) < 1e-6 and abs(float(g[2]) + 12) < 1e-6, g)
+
+    # 下拉弹层每次展开都新建，旧的必须回收
+    combo = win.page_device.cb_out
+    for _ in range(2):
+        combo._open()
+        for _ in range(3):
+            app.processEvents()
+        combo._popup.close()
+        for _ in range(3):
+            app.processEvents()
+    # deleteLater 排的是 DeferredDelete，processEvents 不会处理，要显式清一次
+    from PySide6.QtCore import QEvent as _QE
+    app.sendPostedEvents(None, _QE.Type.DeferredDelete)
+    n_pop = len([w for w in combo.findChildren(_QW)
+                 if w.__class__.__name__ == "_PopupCard"])
+    check("下拉弹层不累积", n_pop <= 1, n_pop)
+
+    # 备注框只在 editingFinished 存盘，关窗前 flush 一下才不丢
+    mute_p = win.page_mute
+    target = mute_p._games()[0]
+    mute_p._select(target)
+    mute_p.note_edit.setText("临时备注")
+    mute_p.flush_edits()
+    check("flush_edits 保存未提交的备注",
+          (cfg.get("mute_note_map") or {}).get(target.lower()) == "临时备注",
+          cfg.get("mute_note_map"))
+
+    print("\n== 9) 尺寸与退出 ==")
     win.resize(1120, 760)
     app.processEvents()
+    win.showMaximized()
+    for _ in range(5):
+        app.processEvents()
+    win._save_size()
+    saved = str(cfg.get("window_size"))
+    scr = QGuiApplication.primaryScreen().availableGeometry()
+    check("最大化时存的是还原尺寸（不是屏幕尺寸）",
+          saved == "1120x760" or (saved != f"{scr.width()}x{scr.height()}"
+                                  and int(saved.split("x")[0]) <= 1121),
+          f"{saved} / 屏幕 {scr.width()}x{scr.height()}")
+    win.showNormal()
+    for _ in range(5):
+        app.processEvents()
     win.close()
     app.processEvents()
     check("关窗保存窗口尺寸", cfg.get("window_size") == "1120x760",
           cfg.get("window_size"))
 
-    print("\n== 9) 主题切换：分组标题 / 刻度跟色 ==")
+    print("\n== 10) 主题切换：分组标题 / 刻度跟色 ==")
     from ui_qt import qt_theme
     from ui_qt.qt_widgets import SettingGroup
 
@@ -216,6 +283,7 @@ def main():
           qt_theme.PALETTES[("acrylic", True)].text_dim in dark_css, dark_css)
     check("切回浅色后标题跟着变深",
           qt_theme.PALETTES[("acrylic", False)].text_dim in light_css, light_css)
+    win.page_eq._on_preset("平直")
     check("EQ 推子排跟着主题刷新", win.page_eq.bank.val_labels[0].text() == "0.0",
           win.page_eq.bank.val_labels[0].text())
 
@@ -249,7 +317,7 @@ def main():
             stale.append(f"{w.__class__.__name__}:{hit[0]}")
     check("浅色下没有控件留用深色主题前景色", not stale, stale[:6])
 
-    print("\n== 10) 均衡曲线拖动与推子联动 ==")
+    print("\n== 11) 均衡曲线拖动与推子联动 ==")
     eq2 = win.page_eq
     eq2._on_preset("平直")
     eq2.curve.pointMoved.emit(2, 4.0)
@@ -264,7 +332,7 @@ def main():
     check("非零推子标签带符号", eq2.bank.val_labels[2].text() == "-6.0",
           eq2.bank.val_labels[2].text())
 
-    print("\n== 11) 窗口按钮：图标用图形画、状态跟着窗口走 ==")
+    print("\n== 12) 窗口按钮：图标用图形画、状态跟着窗口走 ==")
     from PySide6.QtGui import QColor
 
     def ink(btn):

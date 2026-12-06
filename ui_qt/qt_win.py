@@ -654,7 +654,15 @@ class MainWindow(QWidget):
 
     def _save_size(self) -> None:
         try:
-            self.cfg.set("window_size", f"{self.width()}x{self.height()}")
+            # 最大化 / 全屏时 width() 是屏幕尺寸，存下来的话下次启动会开出一个
+            # 「不是最大化、但跟屏幕一样大」的怪窗口。这里统一存还原尺寸。
+            if self.isMaximized() or self.isFullScreen():
+                g = self.normalGeometry()
+                w, h = g.width(), g.height()
+            else:
+                w, h = self.width(), self.height()
+            if w > 0 and h > 0:
+                self.cfg.set("window_size", f"{w}x{h}")
         except Exception:
             pass
 
@@ -667,6 +675,15 @@ class MainWindow(QWidget):
 
     def closeEvent(self, e) -> None:
         self._quitting = True
+        # 先把各页「还没来得及提交」的输入收掉（备注框只在 editingFinished 存盘，
+        # 用户打完字直接点关闭就会丢），再存尺寸与配置。
+        for page in getattr(self, "pages", []):
+            fn = getattr(page, "flush_edits", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
         self._save_size()
         try:
             self.cfg.save_now()

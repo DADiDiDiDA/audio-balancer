@@ -630,7 +630,15 @@ class EqPage(Page):
 
     def _on_band(self, i: int, v: float):
         """曲线拖点与推子共用的入口：写配置 + 同步另一侧控件。"""
-        v = round(float(v) * 2) / 2.0
+        # 夹到 ±12 dB 再落盘：控件自己会夹，但凡是从外面（脚本 / 旧配置 /
+        # 以后接的其它入口）进来的越界值，不该被原样写进配置文件让核心去解析。
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return
+        v = max(-EQ_LIMIT, min(EQ_LIMIT, round(v * 2) / 2.0))
+        if not (0 <= i < 10):
+            return
         gains = self._gains()
         if abs(gains[i] - v) < 1e-6:
             return
@@ -990,6 +998,11 @@ class MutePage(Page):
             if r.name == self._sel:
                 r.desc_lbl.setText(text[:40])
                 r.desc_lbl.setVisible(bool(text))
+
+    def flush_edits(self):
+        """关窗口前收尾：备注框只在 editingFinished 存盘，打完字直接点关闭会丢。"""
+        if self._sel and not self._loading:
+            self._save_note()
 
     # ---------- 同步 ----------
     def sync_from_config(self):
