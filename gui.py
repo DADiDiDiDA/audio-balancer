@@ -17,6 +17,7 @@ from tkinter import ttk
 from PIL import Image, ImageEnhance, ImageFilter, ImageGrab, ImageTk
 
 import autostart
+import chrome
 import ipc
 import procdesc
 import theme
@@ -26,7 +27,7 @@ from dsp import EQ_BANDS, EQ_GAIN_LIMIT, eq_band_label
 from theme import FONT
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.9.3"
+VERSION = "1.9.4"
 
 SIDE_W = 192
 
@@ -146,6 +147,27 @@ def _fmt_lufs(v):
     return "静音" if v < -60 else "%.1f" % v
 
 
+class _WinBtn:
+    """自绘标题栏按钮的悬停态：只切一张底图的显隐 + 描边色，不重绘整页。"""
+
+    def __init__(self, cv, bg, glyphs, kind, pal):
+        self.cv, self.bg, self.glyphs = cv, bg, list(glyphs)
+        self.kind, self.pal = kind, pal
+
+    def hover(self, on):
+        try:
+            self.cv.itemconfigure(self.bg, state="normal" if on else "hidden")
+        except Exception:
+            return
+        if self.kind == "close":
+            fill = "#ffffff" if on else self.pal["sub"]
+            for g in self.glyphs:
+                try:
+                    self.cv.itemconfigure(g, fill=fill)
+                except Exception:
+                    pass
+
+
 class AppWindow:
     def __init__(self, root, config, engine, muter, cmd_queue, guard=None,
                  start_hidden=False):
@@ -205,12 +227,17 @@ class AppWindow:
         self._nav_hover = None
 
         root.title(APP_TITLE)
+        # 自绘标题栏的按钮矩形（chrome.install 依赖它做命中排除，见下面 _install_chrome）
+        self._winbtn_rects = []
+        self._frame_custom = False
         # window_size 是纯文本配置，被改坏时（"abc" / "940" / ""）直接交给 Tk
         # 会抛 TclError，界面根本起不来。校验不过就用默认尺寸。
         geom = config.get("window_size", "940x790")
         if not window_size_ok(geom):
             geom = "940x790"
         root.geometry(geom)
+        # 记下想要的客户区尺寸：自绘标题栏装好后要重设一次（见 _install_chrome）
+        self._want_size = tuple(int(v) for v in geom.lower().split("x"))
         root.minsize(900, 760)
         root.configure(bg=self.pal["bg"])
         theme.apply_acrylic(root, self.dark, alpha=1.0)
@@ -235,11 +262,42 @@ class AppWindow:
         self.root.after(50, self.render)
         self._poll()
         self.root.update_idletasks()
+        self._install_chrome()
         self._capture_glass()
         if not start_hidden:
             root.deiconify()
         # 标题栏深浅色必须在窗口真正映射之后设，否则 DwmSetWindowAttribute 无效
         self.root.after(80, self._apply_frame)
+        # 尺寸校正必须在窗口真正映射之后（deiconify 是异步的，映射时 Tk 会把缓存的
+        # geometry 再套一遍，早于它做校正等于白做）——绑 <Map> 最稳。
+        self.root.bind("<Map>", lambda _e: self.root.after_idle(self._measure_delta),
+                       add="+")
+
+    def _install_chrome(self):
+        """装上自绘标题栏（去掉系统标题栏，保留系统的拖动/吸附/缩放）。
+
+        chrome.install 内部会先 update_idletasks 把 toplevel 建出来；拿不到父
+        窗口就返回 False，这里保持 _frame_custom=False，程序退回系统标题栏 ——
+        宁可不好看，也不能让窗口不能拖。
+        """
+        if str(self.config.get("ui_frame", "custom") or "custom") == "native":
+            return
+        res = chrome.install(
+            self.root, title_h=56, border=6,
+            exclude=lambda: list(getattr(self, "_winbtn_rects", [])))
+        if not res:
+            return
+        self._frame_custom = True
+        self._frame_delta = res
+        # 尺寸补偿：抹掉标题栏后 Tk 仍会按它以为的边框再加一圈，客户区比请求值大。
+        # 这里不去跟 Tk 的账本较劲 —— 记下「实际客户区 - 请求值」的差，
+        # 存盘时把它减掉，于是「启动 → 保存」始终稳定在同一个视觉尺寸。
+        self._size_delta = (0, 0)
+        dx, dy = res
+        try:
+            self.root.minsize(max(1, 900 - dx), max(1, 760 - dy))
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- 外观
     def _style_ttk(self):
@@ -268,6 +326,41 @@ class AppWindow:
     def _apply_frame(self):
         try:
             theme.apply_acrylic(self.root, self.dark, alpha=1.0)
+        except Exception:
+            pass
+        self._measure_delta()
+
+    def _save_size(self):
+        """要写进配置的尺寸：客户区减去自绘标题栏带来的固定偏差。
+
+        不这么减的话，每次「关窗存尺寸 → 下次启动」窗口都会大一圈
+        （实测每轮 +18/+47），几次之后就会超出屏幕。
+        """
+        try:
+            cw, ch = chrome.client_size(self.root) if self._frame_custom else (
+                self.root.winfo_width(), self.root.winfo_height())
+            dx, dy = getattr(self, "_size_delta", (0, 0))
+            if not cw or not ch:
+                return 0, 0
+            return cw - dx, ch - dy
+        except Exception:
+            return 0, 0
+
+    def _measure_delta(self):
+        """量一次「实际客户区 - 请求值」的差（只量，不改尺寸）。
+
+        自绘标题栏之后 Tk 的边框账本是错的：`wm geometry(940x790)` 实际得到
+        958x837。差值是常量，存盘时减掉它、"启动时再原样加回来"，视觉尺寸就
+        稳定了 —— 不用和 Tk 的几何算法较劲（试过 SetWindowPos 直接定死，
+        映射时会被 Tk 用缓存的 geometry 覆盖回去）。
+        """
+        if not getattr(self, "_frame_custom", False):
+            return
+        try:
+            w, h = getattr(self, "_want_size", (940, 790))
+            cw, ch = chrome.client_size(self.root)
+            if cw and ch:
+                self._size_delta = (cw - w, ch - h)
         except Exception:
             pass
 
@@ -644,6 +737,7 @@ class AppWindow:
         self._painter = p
         self._render_footer(p, x, w, H)
         getattr(self, "_page_" + self.page)(p, x, 24, w, H - 56)
+        self._render_window_buttons(p, W)
 
         self._hits = p.hits
         self._update_live()
@@ -662,21 +756,23 @@ class AppWindow:
 
         # 品牌区：与 icon.ico 同款（蓝色圆角方 + 三根白柱，比例照搬，保证
         # 标题栏 / 侧栏 / 任务栏三处图标一致）
-        ui_kit.shape(cv, 24, 22, 38, 38, 10, fill=pal["accent"])
-        for bx, top, bot in ((32, 41, 53), (39, 33, 53), (46, 37, 53)):
+        # 没有系统标题栏了，品牌块整体上移，落在「标题区」里（这块区域系统按
+        # HTCAPTION 处理，按住就能拖窗口，和更新器一致）
+        ui_kit.shape(cv, 22, 14, 36, 36, 10, fill=pal["accent"])
+        for bx, top, bot in ((29, 32, 44), (36, 24, 44), (43, 28, 44)):
             ui_kit.shape(cv, bx, top, 5, bot - top, 2, fill=pal["on_accent"])
-        cv.create_text(74, 33, text=APP_TITLE, font=(FONT, 12, "bold"),
+        cv.create_text(70, 25, text=APP_TITLE, font=(FONT, 12, "bold"),
                        fill=pal["text"], anchor="w")
-        cv.create_text(74, 52, text="v" + VERSION, font=(FONT, 9),
+        cv.create_text(70, 44, text="v" + VERSION, font=(FONT, 9),
                        fill=pal["dim"], anchor="w")
-        cv.create_line(22, 80, SIDE_W - 22, 80, fill=pal["line"])
+        cv.create_line(22, 64, SIDE_W - 22, 64, fill=pal["line"])
 
         # 悬停底：一条隐藏的圆角图，_side_motion 时挪到鼠标所在项
         self._nav_hover = ui_kit.shape(cv, 14, 0, SIDE_W - 28, 42, 11,
                                        fill=pal["nav_hover"])
         cv.itemconfigure(self._nav_hover, state="hidden")
 
-        y = 94
+        y = 78
         for key, label in NAV:
             active = (key == self.page)
             if active:
@@ -724,7 +820,11 @@ class AppWindow:
                                 "press": lambda _x, _y: self._cycle_theme()})
 
     def _set_nav_hover(self, top):
-        """悬停高亮：只挪一张隐藏的图，不重画整栏（重画会打断正在拖的东西）。"""
+        """悬停高亮：只挪一张隐藏的图，不重画整栏（重画会打断正在拖的东西）。
+
+        这张图是**先于**导航项创建的，天然压在它们下面；千万不要 tag_raise ——
+        一 raise 就盖住图标和文字，鼠标移上去整行字就"消失"了。
+        """
         item = getattr(self, "_nav_hover", None)
         if item is None:
             return
@@ -734,7 +834,6 @@ class AppWindow:
             else:
                 self.side.coords(item, 14, top)
                 self.side.itemconfigure(item, state="normal")
-                self.side.tag_raise(item)
         except Exception:
             pass
 
@@ -763,6 +862,69 @@ class AppWindow:
             pass
         self._refresh_save()
 
+    # ---------------------------------------------------------------- 窗口按钮
+    def _is_max(self):
+        try:
+            return self.root.state() == "zoomed"
+        except Exception:
+            return False
+
+    def _win_click(self, kind):
+        """自定义标题栏上的三个按钮。最小化交给系统（窗口本身不是 overrideredirect，
+        iconify 正常）；关闭沿用「收进托盘」的老行为。"""
+        try:
+            if kind == "min":
+                self.root.iconify()
+            elif kind == "max":
+                self.root.state("normal" if self._is_max() else "zoomed")
+            else:
+                self.hide()
+        except Exception:
+            pass
+
+    def _render_window_buttons(self, p, W):
+        """右上角的最小化 / 最大化 / 关闭。
+
+        这三个矩形必须登记进 `_winbtn_rects`：chrome.py 的命中测试会把它们从
+        「标题栏」里排除，否则点上去只会拖窗口、按不到按钮。
+        """
+        self._winbtn_rects = []
+        if not getattr(self, "_frame_custom", False):
+            return
+        pal = self.pal
+        bw, bh, top = 34, 26, 9
+        x0 = W - 10 - bw * 3
+        for i, kind in enumerate(("min", "max", "close")):
+            bx = x0 + i * bw
+            # 注意：按钮画在 body 画布上（坐标从侧栏右边算起），而 chrome 的命中
+            # 测试用的是窗口客户区坐标 —— 登记时要把侧栏宽度加回来，否则会把
+            # 内容区同一水平位置误判成按钮，那块地方就拖不动窗口了。
+            rect = (bx, top, bx + bw, top + bh)
+            self._winbtn_rects.append((bx + SIDE_W, top, bx + bw + SIDE_W, top + bh))
+            bg_fill = "#e81123" if kind == "close" else pal["card2"]
+            bg = ui_kit.shape(p.cv, bx, top, bw, bh, 8, fill=bg_fill)
+            p.cv.itemconfigure(bg, state="hidden")
+            cx, cy = bx + bw / 2.0, top + bh / 2.0
+            glyphs = []
+            if kind == "min":
+                glyphs.append(p.cv.create_line(cx - 6, cy + 1, cx + 6, cy + 1,
+                                               fill=pal["sub"], width=1.4,
+                                               capstyle="round"))
+            elif kind == "max":
+                glyphs.append(p.cv.create_rectangle(
+                    cx - 5.5, cy - 5.5, cx + 5.5, cy + 5.5,
+                    outline=pal["sub"], width=1.4))
+            else:
+                glyphs.append(p.cv.create_line(cx - 5, cy - 5, cx + 5, cy + 5,
+                                               fill=pal["sub"], width=1.4,
+                                               capstyle="round"))
+                glyphs.append(p.cv.create_line(cx + 5, cy - 5, cx - 5, cy + 5,
+                                               fill=pal["sub"], width=1.4,
+                                               capstyle="round"))
+            p.hits.append({"box": rect, "cursor": "hand2",
+                           "widget": _WinBtn(p.cv, bg, glyphs, kind, pal),
+                           "press": (lambda _x, _y, k=kind: self._win_click(k))})
+
     def _goto(self, key):
         if key == self.page:
             return
@@ -780,7 +942,7 @@ class AppWindow:
 
         # --- 当前响度 ---
         cy = y + 58
-        p.card(x, cy, w, 100)
+        p.card(x, cy, w, 96)
         p.text(x + 22, cy + 20, "当前响度", 10, pal["sub"])
         self.m_lufs = p.text(x + 22, cy + 54, "—", 22, bold=True)
         p.text(x + 22 + 118, cy + 58, "LUFS", 9, pal["dim"])
@@ -800,21 +962,23 @@ class AppWindow:
         p.text(mx1, my + 22, "−5", 8, pal["dim"], anchor="e")
 
         # --- 音量均衡预设 ---
-        py = cy + 112
-        p.card(x, py, w, 92)
-        p.section(x + 22, py + 22, "音量均衡预设",
+        # 标题→分段→说明按「24 / +22 / +40」排，和下面几张卡一致；
+        # 以前分段紧贴标题（只隔 12px），中文标题带「!」时看着像压在分段上。
+        py = cy + 108
+        p.card(x, py, w, 104)
+        p.section(x + 22, py + 24, "音量均衡预设",
                   tip="一次设好目标响度、范围、上限和跟随快慢；"
                       "选好之后手动微调任何一项，会自动切到「自定义」。")
         idx = self._preset_index()
-        self.m_preset_seg = p.segment(x + 22, py + 34, w - 44, 30,
+        self.m_preset_seg = p.segment(x + 22, py + 46, w - 44, 32,
                                       [n for n, _s, _d in LOUD_PRESETS], idx,
                                       self._on_preset)
-        self.m_preset_desc = p.text(x + 22, py + 72, LOUD_PRESETS[idx][2], 9,
+        self.m_preset_desc = p.text(x + 22, py + 88, LOUD_PRESETS[idx][2], 9,
                                     pal["sub"], width=w - 44)
 
         # --- 处理方式 ---
-        by = py + 102
-        p.card(x, by, w, 206)
+        by = py + 114
+        p.card(x, by, w, 200)
         p.section(x + 22, by + 24, "处理方式",
                   tip="自动电平：低于目标就提、高于目标就压，让声音一直待在目标附近；"
                       "仅限制：只压过响的部分，安静内容原样通过（不放大底噪）。")
@@ -843,7 +1007,7 @@ class AppWindow:
                 tip="允许的偏差带。落在目标附近这个范围内就不动手，避免一直微调导致的「呼吸感」。")
 
         # --- 限制与余量 ---
-        ly = by + 214
+        ly = by + 208
         p.card(x, ly, w, 178)
         p.section(x + 22, ly + 24, "限制与余量",
                   tip="这几项是安全边界：决定最多能提升/衰减多少，以及输出峰值的天花板。")
@@ -1090,10 +1254,12 @@ class AppWindow:
         p.text(x, y + 4, "自动静音", 20, bold=True)
         p.text(x, y + 34, "名单里的程序切到后台就静音，回到前台按设定音量恢复", 10, pal["sub"])
 
-        cy = y + 62
+        cy = y + 64
         gap = 16
         cw = (w - gap) / 2.0
-        ch = 180
+        # 三行开关 + 说明：125% DPI 下 10pt 标题的行高是 23px，原来 46px 的行距会让
+        # 说明文字紧贴标题下沿。现在行距 50、说明下移 3px，卡片相应加高。
+        ch = 196
 
         # ---- 左：规则（只有「后台静音」这一条，外加两个开关）----
         p.card(x, cy, cw, ch)
@@ -1103,14 +1269,14 @@ class AppWindow:
             p.text(x + 20, ry, title, 10)
             p.help(x + 20 + ui_kit.text_width(title, 10) + 10, ry, tip)
             p.toggle(x + cw - 20 - 46, ry - 7, get, cb)
-            p.text(x + 20, ry + 19, note, 9, pal["sub"])
+            p.text(x + 20, ry + 22, note, 9, pal["sub"])
 
-        row(cy + 52, "启用自动静音", "关掉后立刻恢复所有程序的原音量",
+        row(cy + 54, "启用自动静音", "关掉后立刻恢复所有程序的原音量",
             lambda: bool(cfg.get("mute_enabled", True)), self._on_mute, "总开关")
-        row(cy + 98, "挂机静音", "名单程序在后台时只静音它自己",
+        row(cy + 104, "挂机静音", "名单程序在后台时只静音它自己",
             lambda: bool(cfg.get("mute_listed_in_background", True)),
             self._on_mute_bg, "唯一规则，不影响其它程序")
-        row(cy + 144, "丢弃手动音量", "前台时强制用设定音量",
+        row(cy + 154, "丢弃手动音量", "前台时强制用设定音量",
             lambda: bool(cfg.get("mute_force_fg", False)), self._on_force_fg,
             "忽略你在系统音量里手调的值，直接写成固定音量")
 
@@ -1119,22 +1285,24 @@ class AppWindow:
         p.card(bx, cy, cw, ch)
         p.section(bx + 20, cy + 24, "音量", "默认值 / 后台 / 过渡", right=bx + cw - 20)
         col = cw - 40
-        p.field(bx + 20, cy + 46, col, "默认前台音量",
+        p.field(bx + 20, cy + 48, col, "默认前台音量",
                 float(cfg.get("mute_fg_volume", 1.0)), 0, 1, 0.05, self._on_fg,
                 fmt=lambda v: "%.0f%%" % (v * 100),
                 tip="没有单独设过的程序在前台时用这个音量，一般 100%。")
-        p.field(bx + 20, cy + 92, col, "后台压到",
+        p.field(bx + 20, cy + 98, col, "后台压到",
                 float(cfg.get("mute_bg_volume", 0.0)), 0, 1, 0.05, self._on_bg,
                 fmt=lambda v: "%.0f%%" % (v * 100),
                 tip="名单程序在后台时压到多少音量。0% 完全静音。")
-        p.field(bx + 20, cy + 138, col, "渐变时长",
+        p.field(bx + 20, cy + 148, col, "渐变时长",
                 float(cfg.get("mute_easing_ms", 300)), 100, 2000, 50,
                 self._on_easing, fmt=lambda v: "%.0f ms" % v,
                 tip="音量变化的过渡时间，太短会「啪」一下。")
 
         # ---- 名单 ----
         gy = cy + ch + 12
-        head, foot_h = 52, 132
+        # foot 区要装下「备注行 + 添加/删除/恢复按钮」：8 + 94 + 32 = 134，
+        # 取 136 留 2px 余量，否则按钮底边会压出卡片 2px（审计会抓到）
+        head, foot_h = 52, 136
         row_px, base_px = self._list_metrics()
         avail = int(H - gy - 8 - head - foot_h)
         rows = max(3, (avail - base_px) // max(1, row_px))
@@ -2298,15 +2466,17 @@ class AppWindow:
             pass
 
     def hide(self):
-        self.config.set("window_size", "%sx%s" % (
-            self.root.winfo_width(), self.root.winfo_height()))
+        w, h = self._save_size()
+        if w and h:
+            self.config.set("window_size", "%sx%s" % (w, h))
         self.config.save_now()
         self.root.withdraw()
 
     def quit(self):
         try:
-            self.config.set("window_size", "%sx%s" % (
-                self.root.winfo_width(), self.root.winfo_height()))
+            w, h = self._save_size()
+            if w and h:
+                self.config.set("window_size", "%sx%s" % (w, h))
             self.muter.restore()
         except Exception:
             pass

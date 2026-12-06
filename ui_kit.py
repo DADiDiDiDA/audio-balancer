@@ -512,7 +512,11 @@ class Painter:
         """
         if shadow:
             shade = mix(self.pal["bg"], "#0b1220", 0.36 if self._dark() else 0.06)
-            shape(self.cv, x, y + 3, w, h, r + 1, fill=shade)
+            img = shape(self.cv, x, y + 3, w, h, r + 1, fill=shade)
+            # 打上 shadow 标记：它比卡片本身低 3px，做「有没有越界」的审计时不能
+            # 把阴影当成内容（否则卡片贴到页脚就会被误报）。
+            if img is not None:
+                self.cv.addtag_withtag("shadow", img)
         return shape(self.cv, x, y, w, h, r,
                      fill=fill or self.pal["card"], outline=outline or self.pal["line"])
 

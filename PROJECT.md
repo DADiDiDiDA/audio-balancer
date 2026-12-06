@@ -623,3 +623,22 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   第 22 节覆盖。
 - 回归：`_ui_audit.py 940x790 900x760` 全 0 越界；`_audit_buttons.py` 40 项全过；
   `verify_eq` 46 / `verify_preset` / `verify_mute_ui_192` / `verify_rdp` / `verify_persist` 68 全过。
+
+## v1.9.4 补记：自绘标题栏 / 深色文字 / 间距
+
+- **`chrome.py`**：子类化窗口过程去掉非客户区（`WM_NCCALCSIZE` 把 rgrc[0] 抄成
+  窗口矩形再返回 0），`WM_NCHITTEST` 把顶部 56px 报 `HTCAPTION`、四周 6px 报
+  `HTLEFT/HTTOP/…`、窗口按钮矩形报 `HTCLIENT`。这样拖动、双击最大化、Aero Snap、
+  原生缩放全部保留，程序不需要自己算拖动和缩放。
+  - 两个必须踩过的坑：① 只 `return 0` 不抄 rgrc，标题栏不会消失；
+    ② 子类化后要 `SetWindowPos(SWP_FRAMECHANGED)` 才会重新算非客户区。
+  - `overrideredirect(True)` 不能用：那样窗口不能拖、不能缩放、不进任务栏。
+  - Tk 的边框账本是错的（客户区比请求值大 18x47）：不要去改 Tk 的几何，
+    而是**存盘时减掉这个固定偏差**（`_save_size()`），否则每次启动窗口都会大一圈。
+  - 窗口按钮画在 body 画布上，登记命中矩形时要把 `SIDE_W` 加回去（客户区坐标）。
+- **深色调色板**：`sub` `#9aa3b2 → #adb7c6`、`dim` `#8a93a1 → #9aa4b4`。
+- **间距**：响度页预设卡 92 → 104（标题 +24 / 分段 +46 / 说明 +88），
+  静音页规则卡 180 → 196（行距 50、说明 +22），名单卡 `foot_h` 132 → 136（按钮不再压出卡片）。
+- **侧栏悬停**：`_nav_hover` 在导航项之前创建，天然压在文字下面；**不要 `tag_raise`**。
+- 回归：新增 `verify_chrome.py`（16 项：客户区 == 窗口、命中测试、尺寸不漂）；
+  `_ui_audit` 940x790 与 900x760 均 0 越界（阴影图打 `shadow` 标记，不计入越界）。
