@@ -208,6 +208,35 @@ def app_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+_CONFIG_DIR = ""
+
+
+def config_dir():
+    """配置目录：exe 同目录可写就放旁边（便携），否则回落 %APPDATA%\\AudioBalancer。
+
+    程序放进 Program Files、只读盘或网络盘时，exe 目录写不进去 —— Config.save 会
+    返回 False，用户调好的响度/均衡/静音名单重启后全部丢失且没有任何提示。
+    探测结果缓存，运行期间目录不变。
+    """
+    global _CONFIG_DIR
+    if _CONFIG_DIR:
+        return _CONFIG_DIR
+    fallback = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AudioBalancer")
+    for cand in (app_dir(), fallback):
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, ".write_test")
+            with open(probe, "w") as f:
+                f.write("1")
+            os.remove(probe)
+            _CONFIG_DIR = cand
+            return cand
+        except Exception:
+            continue
+    _CONFIG_DIR = app_dir()      # 都不可写：维持原路径，让上层照常报到日志
+    return _CONFIG_DIR
+
+
 @contextlib.contextmanager
 def _file_lock(path, timeout=2.0):
     """给配置文件加一个跨进程独占锁（拿不到也继续，宁可竞争也别丢改动）。
@@ -256,7 +285,7 @@ def _file_lock(path, timeout=2.0):
 
 class Config:
     def __init__(self, path=None, autosave_delay=0.4):
-        self.path = path or os.path.join(app_dir(), "config.json")
+        self.path = path or os.path.join(config_dir(), "config.json")
         self.save_error = None
         self.load_error = None
         self.saved_at = 0.0

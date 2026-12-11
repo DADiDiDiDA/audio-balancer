@@ -715,3 +715,20 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   不限宽的话 1220 窗口下每根推子间隔 92px、本体 42px，看着像散落的一排线。
 - 曲线节点的 x 用 `(i + 0.5) * 宽度/10`，与推子所在格子的中心对齐；曲线左右不留内边距，
   否则差 5px 能看出来歪。
+
+## v1.10.5 / v1.10.6 补记
+
+- **配置目录可写探测**（v1.10.6）：`config.config_dir()` 按「exe 同目录 → `%APPDATA%\AudioBalancer`」
+  顺序写探针试可写，结果存 `_CONFIG_DIR` 缓存；`Config.__init__` 的默认路径改用它。
+  **`app_dir()` 不动**——`spawn_ui` 找 `main.py`、`icon.ico`、日志路径都还依赖 exe 目录。
+  只读目录下可 `Config.save()` 原本只是返回 False（静默丢改动），现在至少能写进 APPDATA。
+- **`verify_qt_ui`「侧栏状态跟着更新」必须显式驱动**：`side_status` 只在 `_poll`（读
+  `ipc.read_status()`）里更新，页面 `sync(fake)` 不碰它。测试里靠定时器碰巧跑过一轮 =
+  时序运气，机器一忙就稳定失败。改为直接 `win._update_side_status(fake)`。
+- **`ThemedCombo` 弹层要关旧 + deleteLater**（v1.10.5）：每次 `_open` 新建弹层并以行控件为父级，
+  连点下拉会累积；现在先关掉旧弹层再建。
+- **EQ 曲线只认绘图区内的点**：原先点到下方的频率刻度（`-12 dB` 标签位置）会被算成该段增益
+  -12 dB。`_in_plot()` 做纵向判定后再改值。
+- **`closeEvent` 先 `flush_edits()`**：备注输入框只在 `editingFinished` 保存，敲完直接关窗会丢。
+- **最大化时保存 `normalGeometry()`**：`_save_size` 直接存 `geometry()` 会把最大化尺寸写进配置，
+  下次启动按最大化尺寸铺满，退出最大化后窗口变小不复原。

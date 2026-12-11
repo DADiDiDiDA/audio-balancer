@@ -183,6 +183,9 @@ def main():
             ok = False
             print("    异常：", exc)
     check("五页 sync 都正常", ok)
+    # 侧栏由 _poll 定时器驱动，页面 sync 不碰它。测试不能靠「定时器碰巧在检查前
+    # 跑过一轮」这种时序运气——显式喂一次假状态，否则机器忙时稳定失败
+    win._update_side_status(fake)
     check("侧栏状态跟着更新", "运行中" in win.side_status.text(), win.side_status.text())
     check("响度表拿到 LUFS", win.page_loud.meter._lufs == -18.4,
           win.page_loud.meter._lufs)
