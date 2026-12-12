@@ -1236,7 +1236,11 @@ class ProgramRow(QFrame):
         m.addSeparator()
         act_excl = m.addAction("排除此文件夹（不再检查）")
 
-        act = m.exec(e.globalPos())
+        try:
+            act = m.exec(e.globalPos())
+        finally:
+            # 每次右键都新建菜单，不销毁会一直挂在行控件下面（实测常驻累积）
+            m.deleteLater()
         if act is None:
             return
         if act is act_update:

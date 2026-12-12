@@ -638,6 +638,13 @@ class MainWindow(QWidget):
                 # 那是它自己的下限，对 Qt 版偏窄，直接用默认尺寸，不硬拉。
                 if w < self._min_w or h < self._min_h:
                     return self._default_size()
+                # 外接大屏上存下的尺寸，拔掉屏 / 换小屏后可能整个超出可用区：
+                # 自绘标题栏被顶到屏幕外就再也拖不回来了。夹回当前主屏。
+                screen = QGuiApplication.primaryScreen()
+                avail = screen.availableGeometry() if screen else None
+                if avail is not None:
+                    w = max(self._min_w, min(w, avail.width()))
+                    h = max(self._min_h, min(h, avail.height()))
                 return w, h
         except Exception:
             pass

@@ -732,3 +732,12 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - **`closeEvent` 先 `flush_edits()`**：备注输入框只在 `editingFinished` 保存，敲完直接关窗会丢。
 - **最大化时保存 `normalGeometry()`**：`_save_size` 直接存 `geometry()` 会把最大化尺寸写进配置，
   下次启动按最大化尺寸铺满，退出最大化后窗口变小不复原。
+
+## v1.10.7 补记：保存尺寸夹取 / 菜单回收
+
+- **`_saved_size()` 返回前要按当前主屏夹取**：配置里 `window_size` 只校验 600~6000，
+  不夹可用区 → 外接大屏上存的 6000×4000，拔屏后窗口整个出屏，自绘标题栏拖不回来。
+  `w = max(min_w, min(w, avail.width()))`，h 同理；`_default_size()` 本来就有夹取，
+  别只在默认分支夹、保存分支漏掉。
+- **`contextMenuEvent` 的 `ThemedMenu` 用 `try/finally: m.deleteLater()`**：
+  `exec()` 返回 None 会提前 return，销毁必须覆盖该分支与异常路径。
