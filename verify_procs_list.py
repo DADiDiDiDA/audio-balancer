@@ -169,6 +169,19 @@ def main():
           not no_desc.desc_lbl.isHidden() and no_desc.desc_lbl.text() == "",
           (no_desc.desc_lbl.isHidden(), no_desc.desc_lbl.text()))
 
+    print("\n== 8) 畸形 status 字段不崩界面 ==")
+    for bad in ({"muted": "bad", "foreground": 123, "audio_procs": "oops"},
+                {"muted": [None, 7], "audio_procs": [None, {}, ["x.exe", True]]},
+                {"foreground": "bh3.exe", "audio_procs": [["y.exe"]]}):
+        try:
+            mute.sync(bad)
+            check(f"畸形字段 sync 不抛异常 {str(bad)[:40]}", True)
+        except Exception as e:
+            check(f"畸形字段 sync 不抛异常 {str(bad)[:40]}", False,
+                  f"{type(e).__name__}: {e}")
+    check("foreground 非字符串当空串", mute.live_lbl.text() != "",
+          mute.live_lbl.text())
+
     win.close()
     app.processEvents()
     print(f"\nTOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")

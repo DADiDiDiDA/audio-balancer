@@ -51,6 +51,18 @@ def _b(v, d: bool = False) -> bool:
     return d if v is None else bool(v)
 
 
+def _st_str(st: dict, key: str) -> str:
+    """状态文件里的文本字段：手改坏 / 旧版写入的数字等一律当空串，别让 .strip() 抛异常。"""
+    v = (st or {}).get(key)
+    return v.strip() if isinstance(v, str) else ""
+
+
+def _st_list(st: dict, key: str) -> list:
+    """状态文件里的列表字段：非列表（字符串/数字/对象）一律当空列表。"""
+    v = (st or {}).get(key)
+    return list(v) if isinstance(v, (list, tuple)) else []
+
+
 def _lbl(text: str, size: int = 13, key: str = "text", bold: bool = False,
          wrap: bool = False) -> QLabel:
     from .qt_widgets import WrapLabel
@@ -1196,8 +1208,8 @@ class MutePage(Page):
         self._rebuild_list()
 
     def sync(self, st: dict):
-        muted = st.get("muted") or []
-        fg = (st.get("foreground") or "").strip()
+        muted = _st_list(st, "muted")
+        fg = _st_str(st, "foreground")
         on = _b(self.cfg.get("mute_enabled", True))
         if not on:
             self.live_lbl.setText("已关闭")
@@ -1207,7 +1219,7 @@ class MutePage(Page):
             self.live_lbl.setText(f"当前未压低 · 前台 {os.path.basename(fg) if fg else '—'}")
         # 左侧「运行中的程序」：核心 0.2s 推一份，但只在集合/发声状态变化时重建
         procs = []
-        for item in (st.get("audio_procs") or []):
+        for item in _st_list(st, "audio_procs"):
             try:
                 procs.append((str(item[0]), bool(item[1])))
             except Exception:
@@ -1368,14 +1380,14 @@ class DevicePage(Page):
 
     def _update_actual(self):
         st = getattr(self.host, "status", {}) or {}
-        out = (st.get("output") or "").strip()
+        out = _st_str(st, "output")
         mode = st.get("out_mode")
         if out and out != "-":
             self.actual_lbl.setText("实际输出：%s%s" % (
                 out, "（已绕过音效）" if mode == "raw" else "（经系统音效）"))
         else:
             self.actual_lbl.setText("实际输出：—")
-        d = (st.get("default_name") or "").strip()
+        d = _st_str(st, "default_name")
         self.default_lbl.setText("系统默认输出：%s" % (d or "—"))
 
     def _set_devices(self, ins, outs):
@@ -1412,8 +1424,8 @@ class DevicePage(Page):
 
     def sync(self, st: dict):
         self.host.status = st
-        ins = list(st.get("inputs") or [])
-        outs = list(st.get("outputs") or [])
+        ins = _st_list(st, "inputs")
+        outs = _st_list(st, "outputs")
         self._set_devices(ins, outs)
         self._update_actual()
 
