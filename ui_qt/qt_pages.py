@@ -177,6 +177,35 @@ def qc_alpha(color: str, alpha: float):
     return qc(color, alpha)
 
 
+def _elide_lbl(text: str, size: int = 10, key: str = "text_muted"):
+    """可省略的单行说明文字：窄窗口下让位于标题与按钮，而不是把它们挤掉。"""
+    lbl = ElideLabel(text)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(size)
+    lbl.setFont(f)
+    lbl.setProperty("_fg_key", key)
+    tint(lbl, getattr(THEME.p, key))
+    return lbl
+
+
+class VDivider(QWidget):
+    """两列之间的主题感知竖线：1px、上下各留 10px，不顶到卡片边界。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(1)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+
+    def paintEvent(self, e):
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(qc_alpha(p.border, min(0.20, p.border_alpha + 0.06)))
+        painter.drawRoundedRect(QRectF(0, 10, 1, max(0, self.height() - 20)), 0.5, 0.5)
+        painter.end()
+
+
 class ProgRow(QWidget):
     """「运行中的程序」一行：左侧圆点亮=正在发声，点击把进程名加入名单。"""
 
@@ -188,16 +217,20 @@ class ProgRow(QWidget):
         self._active = bool(active)
         self._hover = False
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(30)
+        self.setFixedHeight(34)          # 与右侧名单行一致，两列基线对齐
         lay = QHBoxLayout(self)
         # 左边距留出圆点位置（圆心 x≈14）
         lay.setContentsMargins(26, 0, 10, 0)
         lay.setSpacing(8)
         self.name_lbl = ElideLabel(name)
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(12)
+        self.name_lbl.setFont(f)
+        tint(self.name_lbl, THEME.p.text)
         self.name_lbl.setToolTip(name)
         lay.addWidget(self.name_lbl, 1)
         if in_list:
-            lay.addWidget(_lbl("名单中", 10, "text_muted"), 0)
+            lay.addWidget(_lbl("名单中", 11, "text_dim"), 0)
 
     def enterEvent(self, e):
         self._hover = True
@@ -226,7 +259,7 @@ class ProgRow(QWidget):
         painter.setBrush(qc_alpha(p.success if self._active else p.text_muted,
                                   1.0 if self._active else 0.30))
         painter.setPen(Qt.NoPen)
-        painter.drawEllipse(QPointF(14, 15), 3.5, 3.5)
+        painter.drawEllipse(QPointF(14, 17), 3.5, 3.5)
         painter.end()
         super().paintEvent(e)
 
@@ -821,7 +854,7 @@ class MutePage(Page):
         cols = QWidget()
         cols_lay = QHBoxLayout(cols)
         cols_lay.setContentsMargins(0, 0, 0, 0)
-        cols_lay.setSpacing(16)
+        cols_lay.setSpacing(0)   # 间距由两列的左右 margin + 中间竖线提供
 
         # 左列头：标题 + 数量 + 用法提示
         lhead = QHBoxLayout()
@@ -830,7 +863,8 @@ class MutePage(Page):
         self.procs_badge = Badge("0 个", "text_muted")
         lhead.addWidget(self.procs_badge, 0)
         lhead.addStretch(1)
-        lhint = _lbl("点亮=正在发声 · 点击加入", 10, "text_muted")
+        lhint = _elide_lbl("点亮=正在发声 · 点击加入", 10, "text_muted")
+        lhint.setToolTip("绿色圆点=正在发声；点击任意行即可加入右侧名单")
         lhead.addWidget(lhint, 0)
 
         parea = QScrollArea()
@@ -846,11 +880,14 @@ class MutePage(Page):
         parea.setWidget(pinner)
         pcol = QWidget()
         pv = QVBoxLayout(pcol)
-        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setContentsMargins(0, 0, 16, 0)
         pv.setSpacing(6)
         pv.addLayout(lhead)
         pv.addWidget(parea)
-        cols_lay.addWidget(pcol, 0)
+        cols_lay.addWidget(pcol, 1)      # 等宽：两列视觉权重一致
+        self.divider = VDivider()
+        cols_lay.addWidget(self.divider, 0)
+        self.cols_lay = cols_lay          # 供布局回归检查等宽与竖线
 
         # 右列头：原「名单里的程序」全套
         head = QHBoxLayout()
@@ -859,7 +896,7 @@ class MutePage(Page):
         self.sum_badge = Badge("0 个", "text_muted")
         head.addWidget(self.sum_badge, 0)
         head.addStretch(1)
-        self.live_lbl = _lbl("", 11, "text_muted")
+        self.live_lbl = _elide_lbl("", 11, "text_muted")
         head.addWidget(self.live_lbl, 0)
         btn_reset = QPushButton("恢复默认名单")
         btn_reset.setObjectName("ghost")
@@ -880,7 +917,7 @@ class MutePage(Page):
         area.setWidget(inner)
         rcol = QWidget()
         rv = QVBoxLayout(rcol)
-        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setContentsMargins(16, 0, 0, 0)
         rv.setSpacing(6)
         rv.addLayout(head)
         rv.addWidget(area)

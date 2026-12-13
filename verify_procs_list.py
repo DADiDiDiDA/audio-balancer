@@ -10,9 +10,9 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 import config as config_mod
 
@@ -103,6 +103,51 @@ def main():
     for _ in range(10):
         app.processEvents()
     check("切深色不炸、行还在", len(mute._proc_rows) == 0 and mute.procs_badge is not None)
+
+    print("\n== 6) 双列布局：等宽 / 竖线 / 行高 / 窄窗口 ==")
+    from PySide6.QtGui import QImage, QPainter
+    from ui_qt.qt_pages import VDivider
+    from ui_qt.qt_theme import THEME
+
+    stretches = [mute.cols_lay.stretch(i)
+                 for i in range(mute.cols_lay.count())]
+    check("两列等宽、竖线不参与分配 (1:0:1)", stretches == [1, 0, 1], stretches)
+    check("只有一条竖线", len(mute.findChildren(VDivider)) == 1)
+    check("竖线上下留白（不顶到卡片边）", mute.divider.height() >= 20)
+
+    mute.sync({"audio_procs": [["x.exe", True]], "muted": [], "foreground": ""})
+    check("左右两列行高一致 34px", mute._proc_rows[0].height() == 34,
+          mute._proc_rows[0].height())
+
+    win.resize(900, 760)
+    for _ in range(20):
+        app.processEvents()
+    check("窄窗口下状态文字完整保留（可省略不丢字）",
+          mute.live_lbl.width() > 0 and bool(mute.live_lbl.full_text()),
+          (mute.live_lbl.width(), mute.live_lbl.full_text()))
+    check("窄窗口下「恢复默认名单」按钮未被挤掉",
+          any(b.text() == "恢复默认名单" and b.width() > 60
+              for b in mute.findChildren(QPushButton)))
+
+    # 竖线用主题边框色：浅色偏深、深色偏浅，且不能是纯黑/纯白实线
+    for mode in ("light", "dark"):
+        THEME.set_mode(mode)
+        d = VDivider()
+        d.resize(1, 100)
+        img = QImage(1, 100, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        painter = QPainter(img)
+        # 只渲染子绘制，不画 widget 背景（否则采到的是底色而不是竖线）
+        d.render(painter, QPoint(0, 0),
+                 renderFlags=QWidget.RenderFlag.DrawChildren)
+        painter.end()
+        c = img.pixelColor(0, 50)
+        lum = c.red() + c.green() + c.blue()
+        soft = c.alpha() > 0 and c.alpha() < 220   # 半透明，不是实心黑/白
+        tone = lum > 600 if mode == "dark" else lum < 600
+        check(f"{mode} 竖线可见且为柔和主题色", soft and tone,
+              (hex(c.rgb()), c.alpha()))
+    THEME.set_mode("light")
 
     win.close()
     app.processEvents()
