@@ -24,7 +24,7 @@ from config import DEFAULTS
 from presets import EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS, VERSION
 from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter
 from .qt_theme import THEME, tint
-from .qt_widgets import (Badge, Card, SegmentedControl, SettingGroup,
+from .qt_widgets import (Badge, Card, ElideLabel, SegmentedControl, SettingGroup,
                         SettingRow, ThemedCombo, ToggleSwitch)
 
 EQ_LIMIT = 12.0
@@ -175,6 +175,60 @@ class ListRow(QWidget):
 def qc_alpha(color: str, alpha: float):
     from .qt_theme import qc
     return qc(color, alpha)
+
+
+class ProgRow(QWidget):
+    """「运行中的程序」一行：左侧圆点亮=正在发声，点击把进程名加入名单。"""
+
+    clicked = Signal(str)
+
+    def __init__(self, name: str, active: bool, in_list: bool, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self._active = bool(active)
+        self._hover = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(30)
+        lay = QHBoxLayout(self)
+        # 左边距留出圆点位置（圆心 x≈14）
+        lay.setContentsMargins(26, 0, 10, 0)
+        lay.setSpacing(8)
+        self.name_lbl = ElideLabel(name)
+        self.name_lbl.setToolTip(name)
+        lay.addWidget(self.name_lbl, 1)
+        if in_list:
+            lay.addWidget(_lbl("名单中", 10, "text_muted"), 0)
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit(self.name)
+        super().mousePressEvent(e)
+
+    def paintEvent(self, e):
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if self._hover:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(self.rect()).adjusted(0, 1, 0, -1), 8, 8)
+            painter.fillPath(path, qc_alpha(p.text, 0.05))
+        # 发音标志：发声中亮绿色圆点，只挂着音频会话但静默的用灰点
+        painter.setBrush(qc_alpha(p.success if self._active else p.text_muted,
+                                  1.0 if self._active else 0.30))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(QPointF(14, 15), 3.5, 3.5)
+        painter.end()
+        super().paintEvent(e)
 
 
 # ---------------------------------------------------------------- 基类
@@ -689,6 +743,8 @@ class MutePage(Page):
         super().__init__(host)
         self._sel = ""
         self._rows: list[ListRow] = []
+        self._proc_rows: list[ProgRow] = []
+        self._last_procs: list | None = None   # (name, active) 列表缓存，diff 用
         self._build()
         self.v.addStretch(1)
         self.sync_from_config()
@@ -760,6 +816,43 @@ class MutePage(Page):
         # ---------- 名单 ----------
         self.group("静音名单")
         card = Card(padding=14)
+
+        # 左：正在运行的发声程序（点一下加入名单）；右：原名单表格
+        cols = QWidget()
+        cols_lay = QHBoxLayout(cols)
+        cols_lay.setContentsMargins(0, 0, 0, 0)
+        cols_lay.setSpacing(16)
+
+        # 左列头：标题 + 数量 + 用法提示
+        lhead = QHBoxLayout()
+        lhead.setSpacing(8)
+        lhead.addWidget(_lbl("运行中的程序", 12, "text", bold=True), 0)
+        self.procs_badge = Badge("0 个", "text_muted")
+        lhead.addWidget(self.procs_badge, 0)
+        lhead.addStretch(1)
+        lhint = _lbl("点亮=正在发声 · 点击加入", 10, "text_muted")
+        lhead.addWidget(lhint, 0)
+
+        parea = QScrollArea()
+        parea.setWidgetResizable(True)
+        parea.setFrameShape(QFrame.NoFrame)
+        parea.setFixedHeight(216)
+        parea.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        pinner = QWidget()
+        self.procs_lay = QVBoxLayout(pinner)
+        self.procs_lay.setContentsMargins(0, 0, 0, 0)
+        self.procs_lay.setSpacing(2)
+        self.procs_lay.addStretch(1)
+        parea.setWidget(pinner)
+        pcol = QWidget()
+        pv = QVBoxLayout(pcol)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(6)
+        pv.addLayout(lhead)
+        pv.addWidget(parea)
+        cols_lay.addWidget(pcol, 0)
+
+        # 右列头：原「名单里的程序」全套
         head = QHBoxLayout()
         head.setSpacing(8)
         head.addWidget(_lbl("名单里的程序", 12, "text", bold=True), 0)
@@ -774,7 +867,6 @@ class MutePage(Page):
         btn_reset.setFixedHeight(32)
         btn_reset.clicked.connect(self._reset_games)
         head.addWidget(btn_reset, 0)
-        card.lay.addLayout(head)
 
         area = QScrollArea()
         area.setWidgetResizable(True)
@@ -786,7 +878,14 @@ class MutePage(Page):
         self.list_lay.setSpacing(2)
         self.list_lay.addStretch(1)
         area.setWidget(inner)
-        card.lay.addWidget(area)
+        rcol = QWidget()
+        rv = QVBoxLayout(rcol)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(6)
+        rv.addLayout(head)
+        rv.addWidget(area)
+        cols_lay.addWidget(rcol, 1)
+        card.lay.addWidget(cols)
 
         # 单独设置（选中一行后才显示内容）
         self.pick_card = Card(padding=12)
@@ -884,6 +983,42 @@ class MutePage(Page):
             empty.setContentsMargins(12, 8, 12, 8)
             self.list_lay.insertWidget(0, empty)
         self._sync_pick()
+        self._rebuild_procs()
+
+    # ---------- 运行中的程序 ----------
+    def _rebuild_procs(self):
+        """重建左侧「运行中的程序」列表。sync() 按集合变化 diff 后才调用，
+        名单增删后也会调一次（刷新行的「名单中」标记）。"""
+        while self.procs_lay.count() > 1:
+            item = self.procs_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self._proc_rows = []
+        procs = self._last_procs or []
+        in_list = {g.lower() for g in self._games()}
+        for n, active in procs:
+            row = ProgRow(n, active, n.lower() in in_list)
+            row.clicked.connect(self._add_proc)
+            self.procs_lay.insertWidget(self.procs_lay.count() - 1, row)
+            self._proc_rows.append(row)
+        self.procs_badge.setText(f"{len(procs)} 个")
+        if not procs:
+            empty = _lbl("还没检测到持有音频会话的程序。", 11, "text_muted")
+            empty.setContentsMargins(12, 8, 8, 8)
+            self.procs_lay.insertWidget(0, empty)
+
+    def _add_proc(self, name: str):
+        """点左侧运行中的程序行 → 加入名单（已在名单里只提示不重复加）。"""
+        games = self._games()
+        if name.lower() in [g.lower() for g in games]:
+            self.host.notify(f"「{name}」已经在名单里了", ok=False)
+            return
+        games.append(name)
+        self.cfg.set("mute_games", sorted(games, key=str.lower))
+        self._rebuild_list()
+        self.host.notify(f"已添加 {name}")
 
     def _select(self, name: str):
         self._sel = name if self._sel != name else ""
@@ -1028,6 +1163,16 @@ class MutePage(Page):
             self.live_lbl.setText(f"已压低 {len(muted)} 个 · 前台 {os.path.basename(fg) if fg else '—'}")
         else:
             self.live_lbl.setText(f"当前未压低 · 前台 {os.path.basename(fg) if fg else '—'}")
+        # 左侧「运行中的程序」：核心 0.2s 推一份，但只在集合/发声状态变化时重建
+        procs = []
+        for item in (st.get("audio_procs") or []):
+            try:
+                procs.append((str(item[0]), bool(item[1])))
+            except Exception:
+                continue
+        if procs != self._last_procs:
+            self._last_procs = procs
+            self._rebuild_procs()
 
 
 # ---------------------------------------------------------------- 音频设备

@@ -21,6 +21,7 @@ import os
 import psutil
 from comtypes import CLSCTX_ALL
 from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
+from pycaw.api.endpointvolume import IAudioMeterInformation
 from pycaw.pycaw import AudioSession, AudioUtilities
 
 from device_guard import default_render
@@ -102,6 +103,10 @@ class Muter:
         self._last_enum = 0.0
         self._last_tick = None
         self._self_pid = os.getpid()
+        # 进程名 -> 最近峰值（0~1，随时间衰减）。给界面「运行中的程序」列表
+        # 提供「正在发音」标志，按进程名聚合（一个程序多个会话取最大）。
+        self._peaks: dict[str, float] = {}
+        self._last_meter = 0.0
         self.foreground = ""
         self.in_game = False
         self.controlled = 0
@@ -244,7 +249,61 @@ class Muter:
         self._names[pid] = name
         return name
 
+    def _meter_round(self, now):
+        """读一轮所有会话的峰值表，按进程名聚合（一个程序多会话取最大）。
+
+        峰值随轮衰减（×0.5/0.5s）：正在响的程序标志常亮，停下来的几轮内变暗、
+        最后从列表消失。任何失败都不影响静音主流程。
+        """
+        try:
+            if now - self._last_enum > 3.0:
+                self._last_enum = now
+                self._sessions = self._enum()
+                self._names.clear()
+            peaks: dict[str, float] = {}
+            for s in self._sessions:
+                try:
+                    if s.ProcessId == self._self_pid:
+                        continue
+                except Exception:
+                    continue
+                name = self._pname(s)
+                if not name or name in ALWAYS_IGNORE:
+                    continue
+                pk = 0.0
+                try:
+                    meter = s._ctl.QueryInterface(IAudioMeterInformation)
+                    pk = float(meter.GetPeakValue())
+                except Exception:
+                    pk = 0.0
+                if not (pk == pk) or pk < 0.0:      # NaN / 负值兜底
+                    pk = 0.0
+                peaks[name] = max(min(pk, 1.0), peaks.get(name, 0.0))
+            for k, v in self._peaks.items():
+                if k not in peaks:
+                    peaks[k] = v * 0.5
+            # 低于阈值的当「没在响」保留（列表还显示它，只是标志灭掉），
+            # 衰减到几乎为 0 的才清掉，进程退出后 1~2 秒从列表消失
+            self._peaks = {k: v for k, v in peaks.items() if v > 0.002}
+        except Exception:
+            pass
+
+    def audio_proc_list(self):
+        """界面「运行中的程序」列表：[[进程名, 是否正在发音], ...]，发声中的在前。"""
+        out = []
+        for name, pk in sorted(self._peaks.items(),
+                               key=lambda kv: (-kv[1], kv[0])):
+            out.append([name, bool(pk > 0.01)])
+        return out
+
     def tick(self, now):
+        # 会话峰值表：给界面「运行中的程序」列表标「正在发音」。0.5s 一轮
+        # 足够即时（标志是给眼睛看的），QueryInterface + GetPeakValue 都是
+        # 轻量 COM 调用；放在静音开关判断之前——关掉自动静音时列表照常刷新。
+        if now - self._last_meter >= 0.5:
+            self._last_meter = now
+            self._meter_round(now)
+
         cfg = self.config.snapshot()
         if not cfg.get("mute_enabled", True):
             # _orig 非空也要还原：只判断 _vol 时，会话标识变化后 _vol 已清、

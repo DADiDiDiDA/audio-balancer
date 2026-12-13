@@ -163,6 +163,8 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
     last_devices = 0.0
     last_payload = None
     last_write = 0.0
+    last_procs_sig = None
+    procs_payload: list = []
     last_paused = None
     rdp_restored = False
     last_muted = ()
@@ -313,6 +315,13 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
             # 4) 状态文件：UI 进程只读它
             if now - last_status >= 0.2:
                 last_status = now
+                # 「运行中的程序」列表：峰值每 0.5s 都在抖，若原样放进状态
+                # 会把「内容没变不写盘」打破（0.2s 一次建临时文件）。
+                # 只有「哪些程序在发声」的集合变化才更新 payload。
+                procs_sig = tuple(map(tuple, muter.audio_proc_list()))
+                if procs_sig != last_procs_sig:
+                    last_procs_sig = procs_sig
+                    procs_payload = muter.audio_proc_list()
                 st = dict(engine.status)
                 st.update(devices)
                 st.update({
@@ -320,6 +329,7 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                     "foreground": muter.foreground or "",
                     "controlled": int(muter.controlled or 0),
                     "muted": list(muter.muted or []),
+                    "audio_procs": procs_payload,
                     "guard": guard.status() if guard else {},
                 })
                 # 内容没变就别写盘：静音时每秒 5 次「建临时文件 + 原子替换」纯属
