@@ -117,13 +117,18 @@ class ListRow(QWidget):
         lay.setContentsMargins(12, 0, 8, 0)
         lay.setSpacing(10)
 
-        self.name_lbl = _lbl(name, 12, "text")
-        lay.addWidget(self.name_lbl, 0)
+        # 四列固定对齐：名称 | 备注/识别说明 | 百分比 | 移除。
+        # 空备注仍保留占位（不 setVisible(False)），否则百分比会跟着名字长短左右跳动。
+        self.name_lbl = _elide_lbl(name, 12, "text")
+        self.name_lbl.setToolTip(name)
+        lay.addWidget(self.name_lbl, 4)
         tail = desc or note
-        self.desc_lbl = _lbl(tail[:40], 11, "text_muted")
-        self.desc_lbl.setVisible(bool(tail))
-        lay.addWidget(self.desc_lbl, 1)
+        self.desc_lbl = _elide_lbl(tail[:40], 11, "text_muted")
+        self.desc_lbl.setToolTip(tail)
+        lay.addWidget(self.desc_lbl, 3)
         self.pct_lbl = _lbl(f"{pct}%", 11, "text_dim")
+        self.pct_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.pct_lbl.setFixedWidth(56)
         lay.addWidget(self.pct_lbl, 0)
 
         self.del_btn = QPushButton("移除")
@@ -1169,7 +1174,7 @@ class MutePage(Page):
         for r in self._rows:
             if r.name == self._sel:
                 r.desc_lbl.setText(text[:40])
-                r.desc_lbl.setVisible(bool(text))
+                r.desc_lbl.setToolTip(text)
 
     def flush_edits(self):
         """关窗口前收尾：备注框只在 editingFinished 存盘，打完字直接点关闭会丢。"""

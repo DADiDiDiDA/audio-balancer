@@ -149,6 +149,26 @@ def main():
               (hex(c.rgb()), c.alpha()))
     THEME.set_mode("light")
 
+    print("\n== 7) 右列名单四列对齐 ==")
+    cfg.set("mute_games", ["Z.exe", "LongName.exe", "MuMuNxDevice.exe"])
+    cfg.set("mute_note_map", {"longname.exe": "一段识别说明",
+                              "mumunxdevice.exe": "MuMu安卓设备"})
+    mute.sync_from_config()
+    for _ in range(10):
+        app.processEvents()
+    rws = mute._rows
+    check("名单行按配置重建", len(rws) == 3, len(rws))
+    check("百分比列同一竖线（含无备注行）",
+          len({r.pct_lbl.x() for r in rws}) == 1,
+          [r.pct_lbl.x() for r in rws])
+    check("备注列同一竖线（含空备注行）",
+          len({r.desc_lbl.x() for r in rws}) == 1,
+          [r.desc_lbl.x() for r in rws])
+    no_desc = next(r for r in rws if r.name == "Z.exe")
+    check("备注列空文本仍占位（未显式隐藏）",
+          not no_desc.desc_lbl.isHidden() and no_desc.desc_lbl.text() == "",
+          (no_desc.desc_lbl.isHidden(), no_desc.desc_lbl.text()))
+
     win.close()
     app.processEvents()
     print(f"\nTOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")
