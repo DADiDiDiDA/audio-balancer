@@ -741,3 +741,16 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   别只在默认分支夹、保存分支漏掉。
 - **`contextMenuEvent` 的 `ThemedMenu` 用 `try/finally: m.deleteLater()`**：
   `exec()` 返回 None 会提前 return，销毁必须覆盖该分支与异常路径。
+
+## v1.10.8 ~ v1.10.12 补记：发声列表与会话峰值
+
+- 静音页左列「运行中的程序」由 `Muter._meter_round()` 采集会话峰值：0.5 秒一轮、
+  `IAudioMeterInformation.GetPeakValue()`，按进程名取最大；每轮 ×0.5 衰减，
+  只有「发声集合」变化才写状态文件（原始峰值抖动太频繁，不能原样写盘）。
+- **暂停接管时必须清峰值**（v1.10.12）：`main.control_loop` 的 `session.blocked()`
+  分支不调 `muter.tick()`，若不清 `_peaks`，界面会一直把断线前的程序标成
+  「正在发声」。调用 `muter.clear_audio_procs()`，回到本机会话后重新采样即可。
+- `procdesc.py` 的 20 秒缓存与 5 分钟落盘节流统一用 `time.monotonic()`：
+  墙钟回拨会让 `now - last` 为负，缓存长期不过期、识别说明停在旧结果上。
+- 离屏截图/验证脚本里要先停 `qt_win` 的 `_poll_timer` / `_cfg_timer`，
+  否则真实状态会把喂进去的假 status 刷掉。

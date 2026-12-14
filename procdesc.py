@@ -97,7 +97,8 @@ def _save_known():
     global _known_dirty
     if not _known_dirty or not _known_path:
         return
-    now = time.time()
+    # 节流用单调时钟：系统校时把墙钟回拨时，不能让缓存一直不过期。
+    now = time.monotonic()
     if now - getattr(_save_known, "_at", 0.0) < 300.0:
         return
     _save_known._at = now
@@ -154,7 +155,7 @@ def describe(names, force=False, cache_dir=""):
     """
     names = [str(n).strip().lower() for n in (names or []) if str(n).strip()]
     _load_known(cache_dir)
-    now = time.time()
+    now = time.monotonic()      # 墙钟回拨不该让进程说明永远停在旧结果上
     # 只扫「这一批名字」：名单增删后能立刻认出新加的程序，
     # 又不会因为没在运行的程序反复重扫（它们也记进 scanned）。
     fresh = set(names) <= _cache.get("scanned", set())

@@ -207,6 +207,9 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                     muter.in_game = False
                     muter.controlled = 0
                     muter.muted = []
+                    # 峰值表是接管时采的：远程桌面里既不接管也不刷新，留着会让
+                    # 界面一直把断开前的程序标成「正在发声」。
+                    muter.clear_audio_procs()
                     log("远程桌面场景：不接管声音，自动静音已暂停")
             else:
                 if rdp_restored:

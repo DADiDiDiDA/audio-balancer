@@ -296,6 +296,10 @@ class Muter:
             out.append([name, bool(pk > 0.01)])
         return out
 
+    def clear_audio_procs(self):
+        """暂停接管时清掉峰值缓存，避免界面继续显示断线前的「正在发声」。"""
+        self._peaks.clear()
+
     def tick(self, now):
         # 会话峰值表：给界面「运行中的程序」列表标「正在发音」。0.5s 一轮
         # 足够即时（标志是给眼睛看的），QueryInterface + GetPeakValue 都是
