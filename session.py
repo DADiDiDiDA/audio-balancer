@@ -93,7 +93,9 @@ def console_detached(ttl=1.5):
     结果缓存 ttl 秒：引擎每块、界面每次刷新都会问一次，
     真去查 WTS 每次都是内核/LSA 调用，没必要。
     """
-    now = time.time()
+    # 单调时钟：系统校时 / NTP 把墙钟回拨时，time.time() 的差值会变负，
+    # 缓存条目将「永不过期」——会话断开期间会把 blocked=True 冻住好几个小时。
+    now = time.monotonic()
     if now - _detached["t"] < ttl:
         return _detached["value"]
     value = False

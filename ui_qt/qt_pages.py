@@ -243,6 +243,8 @@ class ProgRow(QWidget):
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(12)
         self.name_lbl.setFont(f)
+        # 同步主题键：切皮肤时 refresh_labels 按 _fg_key 重刷，漏了程序名会保留旧主题色
+        self.name_lbl.setProperty("_fg_key", "text")
         tint(self.name_lbl, THEME.p.text)
         self.name_lbl.setToolTip(name)
         lay.addWidget(self.name_lbl, 1)

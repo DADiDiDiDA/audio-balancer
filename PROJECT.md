@@ -754,3 +754,19 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   墙钟回拨会让 `now - last` 为负，缓存长期不过期、识别说明停在旧结果上。
 - 离屏截图/验证脚本里要先停 `qt_win` 的 `_poll_timer` / `_cfg_timer`，
   否则真实状态会把喂进去的假 status 刷掉。
+
+## v1.10.13 补记：热重载 / 主题 / 会话缓存
+
+- **`qt_win._poll_config()` 的两个坑**：
+  1. 焦点判断只认文本输入控件（`QLineEdit / QPlainTextEdit / QTextEdit /
+     QAbstractSpinBox`）。`hasattr(fw, "text")` 对 `QPushButton` 也为真（`.text()` 是方法），
+     点过任意按钮后热重载就整体失效；以后新增文本型控件也要加进这个元组。
+  2. **只有真正调用 `self.cfg.load()` 之后才能推进 `self._mtime`**。被 `is_dirty()`
+     或焦点挡下时直接 return、不更新 `_mtime`，下个 400ms 轮询自动重试；先推进
+     mtime 会把这次外部改动永久吞掉（核心写回的设备/状态界面一直不刷新）。
+- **`ProgRow.name_lbl` 必须设 `_fg_key="text"`**：动态 `tint()` 的文字都靠
+  `refresh_labels()`（`_lbl` / `_elide_lbl` / ListRow 同款）在切皮肤时按属性重刷；
+  自绘行里手写 `tint()` 漏了属性，主题切换后名称保留旧主题色。
+- **`session.console_detached()` 的缓存用 `time.monotonic()`**：`blocked()` 被控制循环
+  每 0.3s 调用一次，缓存 TTL 1.5s。墙钟回拨时 `time.time()` 差值变负，缓存永不过期，
+  `blocked=True` 会把音频暂停冻结数小时。同类「短 TTL 缓存」一律用单调时钟。

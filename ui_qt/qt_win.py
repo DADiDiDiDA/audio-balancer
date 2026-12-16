@@ -19,8 +19,9 @@ import time
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal, QObject
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap)
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QPushButton,
-                               QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QHBoxLayout, QLabel,
+                               QLineEdit, QPlainTextEdit, QPushButton,
+                               QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
 
 import ipc
 from presets import APP_TITLE, VERSION
@@ -582,17 +583,21 @@ class MainWindow(QWidget):
             return
         if m == self._mtime:
             return
-        self._mtime = m
-        # 自己还有没落盘的改动时先别重载：用户刚拖的滑块会被核心写出的旧值盖掉
+        # 自己还有没落盘的改动时先别重载：用户刚拖的滑块会被核心写出的旧值盖掉。
+        # 注意这里**不能**先推进 _mtime——否则这次外部改动被吞掉，等改动落盘 /
+        # 焦点离开后 mtime 已经相等，永远不再重载（界面一直停在旧值）。
         try:
             if self.cfg.is_dirty():
                 return
         except Exception:
             pass
-        # 正在输入框里打字时不要重设控件（会清掉用户没提交的内容）
+        # 正在输入框里打字时不要重设控件（会清掉用户没提交的内容）。
+        # 只认真正的文本输入控件：QPushButton 等也有 .text() 方法，用 hasattr
+        # 会把「刚点过按钮」误判成正在打字，导致热重载整个失效。
         fw = QApplication.focusWidget()
-        if isinstance(fw, (type(None),)) is False and hasattr(fw, "text"):
+        if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox)):
             return
+        self._mtime = m
         try:
             if self.cfg.load():
                 for page in self.pages:
