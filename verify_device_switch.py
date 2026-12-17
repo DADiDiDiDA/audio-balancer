@@ -414,10 +414,26 @@ _e = _eng.Engine(_cfg)
 _ev1, _ev2 = _e._stop, threading.Event()
 check("初始就有一个停止信号", isinstance(_ev1, threading.Event))
 _e._stop = _ev2
+_e._wake.clear()
 _e.request_reload()
 check("request_reload 只停当前这一场", _ev2.is_set() and not _ev1.is_set(),
       (_ev1.is_set(), _ev2.is_set()))
+check("request_reload 同时唤醒监督线程（退避/RDP 暂停时立刻重连）",
+      _e._wake.is_set(), _e._wake.is_set())
 _e._run = False
+
+print("== 16) EV_RELOAD 事件即使 mtime 没变也要重读配置 ==")
+_main_src = open("main.py", encoding="utf-8").read()
+# 定位配置热重载分支：进入分支后必须无条件 config.load()，不能再套
+# 「if new_mtime != mtime」（那样 wake 事件在 mtime 同tick时会被吞掉）。
+_block = _main_src.split("if wake or new_mtime != mtime:", 1)
+check("控制循环存在 wake/new_mtime 热重载分支", len(_block) == 2)
+if len(_block) == 2:
+    _body = _block[1][:600]
+    _load_at = _body.find("config.load()")
+    _nested = _body.find("if new_mtime != mtime:", 0, _load_at if _load_at >= 0 else 600)
+    check("进入分支即无条件 re-load（不受 mtime 再判断限制）",
+          _load_at >= 0 and _nested < 0, (_load_at, _nested))
 
 root.destroy()
 print()

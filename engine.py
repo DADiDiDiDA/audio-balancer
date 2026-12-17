@@ -581,7 +581,11 @@ class Engine:
         return bool(self._thread and self._thread.is_alive())
 
     def request_reload(self):
+        # 会话停止信号之外还要唤醒监督线程：异常退避最长 10 秒、远程桌面
+        # 暂停时 _supervise 正阻塞在 _wake.wait() 上，只 set _stop 的话这次
+        # 重连请求要等到等待到期才生效 —— 表现为「换了设备半天没声音」。
         self._stop.set()
+        self._wake.set()
 
     def _publish(self, **kw):
         self.status.update(kw)

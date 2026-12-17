@@ -263,8 +263,12 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 new_mtime = mtime
             if wake or new_mtime != mtime:
                 before = tuple(config.get(k) for k in keys)
-                if new_mtime != mtime:
-                    config.load()
+                # wake（EV_RELOAD）的意义正是兜住 mtime 没变的情况：界面刚写完
+                # 配置，两次写落进同一时间片时 new_mtime == mtime，只靠 mtime
+                # 判断会把这次改动整个吞掉，用户换了设备却迟迟不生效。
+                # 有脏键时 load() 自己会跳过那几个键，下面的 is_dirty 分支也会
+                # 拦住错误重连，所以进到这个分支后无条件重读是安全的。
+                config.load()
                 after = tuple(config.get(k) for k in keys)
                 # 自己还有没落盘的改动时 load() 会跳过那些键 —— 那不叫「没变化」，
                 # 只是还没写出去；先不推进 mtime，0.4 秒后再看一次。

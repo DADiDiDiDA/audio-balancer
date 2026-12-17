@@ -770,3 +770,18 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - **`session.console_detached()` 的缓存用 `time.monotonic()`**：`blocked()` 被控制循环
   每 0.3s 调用一次，缓存 TTL 1.5s。墙钟回拨时 `time.time()` 差值变负，缓存永不过期，
   `blocked=True` 会把音频暂停冻结数小时。同类「短 TTL 缓存」一律用单调时钟。
+
+## v1.10.14 补记：设备重连的两个边界场景
+
+- **`Engine.request_reload()` 必须同时置 `_stop` 与 `_wake`**：`_stop` 只停「当前这一场」
+  会话（`_session()` 里每场新建 Event），但 `_supervise` 在异常退避（`_wake.wait(backoff)`，
+  backoff 上限 10 秒）和远程桌面暂停时根本不看 `_stop`。只 set `_stop` 会让这段时间里的
+  设备切换请求被吞——用户换了设备最长 10 秒才出声。置 `_wake` 才能立刻打断等待重连；
+  `stop()` 本来就是两个信号都置的，重载应与它对齐。
+- **热重载分支里 `config.load()` 不能再用 mtime 二次判断**：`main.control_loop` 监听
+  `EV_RELOAD` 事件专为兜住「两次写落进同一 mtime 时间片」，`if wake or new_mtime != mtime`
+  进入分支后若再写 `if new_mtime != mtime: config.load()`，mtime 没变时就是按旧内存值
+  重建链路。进入分支后无条件 `config.load()`；两个保护仍在——脏键由 `load()` 自身跳过，
+  `wake and is_dirty` 分支拦下错误重连、留待落盘后的下一轮判断。
+- 以后新增「要求引擎立刻重连」的入口一律用 `request_reload()`（已含两个信号），别直接
+  `engine._stop.set()`。
