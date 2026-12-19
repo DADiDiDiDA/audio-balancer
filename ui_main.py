@@ -64,6 +64,27 @@ class StatusGuard:
         pass
 
 
+def _st_list(v):
+    """跨进程状态里的列表字段兜底：坏类型（标量/字符串/dict）一律退回空列表。
+
+    状态文件是核心进程写的，正常不会坏；但手改、半截写、旧版本残留都可能
+    让字段变成非列表。这个线程是 daemon 且无 try/except 包裹，一次 int()/list()
+    抛异常就会让整条状态刷新链永久停掉（界面数值冻结且无日志）。
+    """
+    return v if isinstance(v, list) else []
+
+
+def _st_str(v):
+    return v if isinstance(v, str) else ""
+
+
+def _st_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _watch_status(status_engine, muter, guard, config, cmds):
     """后台轮询：状态文件 + 配置变化 + 退出事件。"""
     last_mtime = 0.0
@@ -80,13 +101,13 @@ def _watch_status(status_engine, muter, guard, config, cmds):
             s.pop("muted", None)
             s.pop("ts", None)
             status_engine.status = s
-            status_engine.status["inputs"] = st.get("inputs") or []
-            status_engine.status["outputs"] = st.get("outputs") or []
+            status_engine.status["inputs"] = _st_list(st.get("inputs"))
+            status_engine.status["outputs"] = _st_list(st.get("outputs"))
             muter.in_game = bool(st.get("mute_in_game"))
-            muter.foreground = st.get("foreground") or ""
-            muter.controlled = int(st.get("controlled") or 0)
-            muter.muted = list(st.get("muted") or [])
-            guard._s = dict(st.get("guard") or {})
+            muter.foreground = _st_str(st.get("foreground"))
+            muter.controlled = _st_int(st.get("controlled"))
+            muter.muted = _st_list(st.get("muted"))
+            guard._s = st.get("guard") if isinstance(st.get("guard"), dict) else {}
         # 核心进程结束 → UI 跟着退（启动宽限期内不看年龄）。
         # 15 秒（原来 6 秒）：核心偶尔会有一次很长的设备枚举 / 会话枚举
         # （换默认输出时实测能到 2-3 秒），6 秒的阈值会把「正忙」误判成「已退出」，

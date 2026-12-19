@@ -785,3 +785,15 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   `wake and is_dirty` 分支拦下错误重连、留待落盘后的下一轮判断。
 - 以后新增「要求引擎立刻重连」的入口一律用 `request_reload()`（已含两个信号），别直接
   `engine._stop.set()`。
+
+## v1.10.15 补记：Tk 回退路径的畸形状态容错
+
+- `ui_main._watch_status()` 是 daemon 线程，整段状态处理**没有 try/except 包裹**
+  （只有后面的配置 mtime 段有）。任何一处 `int()` / `list()` / `dict()` 抛异常都会
+  直接终结线程，界面状态从此永久冻结、且无任何日志。Qt 主路径在 `qt_pages` 里已有
+  `_st_str/_st_list` 兜底，Tk 回退路径（`TK_UI=1`）遗漏了。
+- 读跨进程状态文件的字段一律假设可能被写坏（手改 / 半截写 / 旧版本残留）：列表字段
+  用 `_st_list`、字符串用 `_st_str`、数字用 `_st_int`、`guard` 非 dict 退回 `{}`。
+  `ipc.read_status()` 只保证顶层是 dict，不保证字段类型。
+- 原则：任何常驻 daemon 线程若没有外层异常隔离，其内部每个可能抛异常的类型转换
+  都必须源头兜底；不能依赖「状态文件一般是好的」。

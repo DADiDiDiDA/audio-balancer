@@ -417,6 +417,47 @@ check("正常键不进 unknown_keys",
 c5.update({"eq_gains": [0] * 10, "no_such_key": 1})
 check("update 也会记", "no_such_key" in c5.unknown_keys, c5.unknown_keys)
 
+print("== 23) Tk 回退 _watch_status 读畸形状态不崩（v1.10.15） ==")
+import ui_main as UI  # noqa: E402
+for bad in (None, 123, "abc", {"a": 1}, 1.5):
+    check("_st_list(%r) = []" % (bad,), UI._st_list(bad) == [])
+check("_st_list 保留合法列表", UI._st_list([1, 2]) == [1, 2])
+for bad in (None, 123, [1], {"a": 1}):
+    check("_st_str(%r) = ''" % (bad,), UI._st_str(bad) == "")
+check("_st_str 保留合法字符串", UI._st_str("ok") == "ok")
+for bad in (None, "abc", [1], {}, float("nan")):
+    check("_st_int(%r) = 0" % (bad,), UI._st_int(bad) == 0)
+check("_st_int 保留合法整数", UI._st_int("42") == 42)
+# 整条状态喂进去：daemon 线程不能因一个坏字段崩掉、冻结整个界面
+import queue as _q  # noqa: E402
+import ipc as _ipc  # noqa: E402
+import unittest.mock as _m  # noqa: E402
+_bad_status = {"controlled": "abc", "muted": 123, "inputs": "oops",
+               "outputs": None, "guard": "bad", "foreground": 999, "ts": 1}
+_se, _mu, _gd = UI.StatusEngine(), type("M", (), {})(), type("G", (), {})()
+_calls = {"n": 0}
+
+
+def _fake_read():
+    _calls["n"] += 1
+    if _calls["n"] == 1:
+        return _bad_status
+    raise SystemExit  # 让 while True 循环退出，避免测试挂住
+
+
+with _m.patch.object(_ipc, "read_status", side_effect=_fake_read), \
+        _m.patch.object(_ipc, "status_age", return_value=0.0), \
+        _m.patch.object(os.path, "getmtime", return_value=0.0):
+    try:
+        UI._watch_status(_se, _mu, _gd, {}, _q.Queue())
+    except SystemExit:
+        pass
+check("畸形状态：inputs 兜底空列表", _se.status["inputs"] == [])
+check("畸形状态：controlled 兜底 0", _mu.controlled == 0)
+check("畸形状态：muted 兜底空列表", _mu.muted == [])
+check("畸形状态：foreground 兜底空串", _mu.foreground == "")
+check("畸形状态：guard 兜底空字典", _gd._s == {})
+
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")
 sys.exit(1 if FAIL else 0)
