@@ -170,6 +170,8 @@ DEFAULTS = {
     ],
     # 界面
     "start_minimized": False,
+    # Tk 界面（TK_UI=1 回退模式）的边框样式：custom 自绘 / native 系统边框
+    "ui_frame": "custom",
     # 外观：auto = 跟随系统「应用模式」；light / dark = 手动固定
     "ui_theme": "auto",
     # 配色皮肤（Qt 界面）：acrylic 亚克力 / monet 莫奈 / miuix 澎湃。

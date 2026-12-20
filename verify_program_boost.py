@@ -206,6 +206,28 @@ check("显式 boosting 不被覆盖", _e.status["boosting"] == ["b.exe"], _e.sta
 _e._publish(running=True)
 check("running=True 不改 boosting", _e.status["boosting"] == ["b.exe"], _e.status)
 
+print("\n== 9) 采集线程死亡后 _sync 自动重建 ==")
+_dead_pl = procloop.ProcessLoopback(1, 48000, 2)     # 从未 start：线程为 None = 死亡
+c9 = config_mod.Config(path=os.path.join(tmp, "c9.json"))
+mgr9 = procloop.BoostManager(c9)
+mgr9._caps[12345] = {"pl": _dead_pl, "scale": 1.5, "name": "x.exe", "tree": [12345]}
+check("_capture_dead 识别死线程", mgr9._capture_dead(_dead_pl))
+_live = procloop.ProcessLoopback(1, 48000, 2)
+import threading as _th
+_live._thread = _th.Thread(target=lambda: _th.Event().wait(2), daemon=True)
+_live._thread.start()
+check("_capture_dead 不误判活线程", not mgr9._capture_dead(_live))
+_live._thread.join(1.0)
+# fake pid 的激活可能成功（采到静音）也可能失败，核心断言：死条目必须先被 drop、
+# 再被新条目替换（新的 pl 对象），绝不能继续用死采集器
+with mock.patch.object(mgr9, "_desired", return_value={12345: ("x.exe", 1.5)}):
+    mgr9._sync()
+ent9 = mgr9._caps.get(12345)
+check("死采集条目被 drop 后重建（换成新采集器）",
+      ent9 is not None and ent9["pl"] is not _dead_pl
+      and mgr9._capture_dead(ent9["pl"]) is False,
+      "ent=%s" % ("新对象" if ent9 and ent9["pl"] is not _dead_pl else ent9))
+
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

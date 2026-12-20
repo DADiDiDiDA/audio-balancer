@@ -913,3 +913,17 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   一律返回当前值（Qt 槽吞异常时表现为"输入无反应"）。两文件顶部补 `import math`。
 - 验证：`verify_persist` 106/106、`verify_qt_ui` 95/95、`verify_program_boost` 35/35；
   第五轮资源核查（反复启停 30 次线程数 1→1、ACT_KEEP=0）无泄漏。
+
+## v1.10.19 补记：第三轮 15 次核查
+
+- **采集线程健康检测**：`BoostManager._capture_dead(pl)`（线程 None / 已退出 = 死），`_sync()`
+  对已有条目先查活，死亡 → `_drop`（还原静音）→ `_add` 重建；专项新增第 9 段
+  （死线程识别 / 活线程不误判 / drop 后重建换新对象）。
+- **增强错误外显**：`engine._publish` 两个发布点带 `boost_error=(boost.error or None)`；
+  `main.control_loop` 跟踪 `last_boost_err` 变化写日志；`ProgramPage.sync` 优先显示
+  「增强失败：<原因>」。
+- **配置键**：`ui_frame`（Tk 回退边框样式）补进 DEFAULTS；其余键经 `_num()` 动态读取，
+  全景核对一致。
+- 其余 12 项核查（DSP 边界 / muter 互操作 / 设备守护 / 睡眠唤醒 / IPC / 预设 / 布局 DPI /
+  安全 / 打包 / 文档一致性）确认健全无改动；布局用离屏渲染验证 900x760 下超长进程名
+  省略、行宽不溢出。

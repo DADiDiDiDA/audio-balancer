@@ -810,7 +810,8 @@ class Engine:
                 win_vol = None
         self._q = q
         self._publish(running=True, error=None, paused=None,
-                      input=in_dev.name, output=out_dev.name)
+                      input=in_dev.name, output=out_dev.name,
+                      boost_error=(boost.error or None) if boost is not None else None)
 
         def capture():
             ensure_com()
@@ -1155,7 +1156,9 @@ class Engine:
                                           out_starves=pl.starves,
                                           out_pad_ms=round(pl.min_pad_ms, 1),
                                           boosting=(boost.names()
-                                                    if boost is not None else []))
+                                                    if boost is not None else []),
+                                          boost_error=(boost.error or None)
+                                          if boost is not None else None)
             except Exception:
                 self._thread_error = traceback.format_exc()
                 self._last_trace = self._thread_error

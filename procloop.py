@@ -775,8 +775,26 @@ class BoostManager:
             if ent is None:
                 self._add(pid, name, scale)
             else:
-                ent["scale"] = scale
+                # 采集线程中途死亡（设备切换 / 格式变化 / COM 错误）时，
+                # ent 还挂在 _caps 里，这里只改倍率的话增强就静默失效了：
+                # 必须先 drop（还原静音）再重建采集。
+                if self._capture_dead(ent.get("pl")):
+                    self._drop(pid)
+                    self._add(pid, name, scale)
+                else:
+                    ent["scale"] = scale
         self._ensure_muted()
+
+    @staticmethod
+    def _capture_dead(pl) -> bool:
+        """采集线程是否已退出（启动失败或运行中出错都算）。"""
+        if pl is None:
+            return True
+        try:
+            t = pl._thread
+            return t is None or not t.is_alive()
+        except Exception:
+            return True
 
     def _add(self, pid, name, scale):
         pl = ProcessLoopback(pid, self.samplerate, self.channels)

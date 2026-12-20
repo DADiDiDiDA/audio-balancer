@@ -1626,6 +1626,12 @@ class ProgramPage(Page):
     def sync(self, st: dict):
         names = self._names()
         live = [x for x in _st_list(st, "boosting") if isinstance(x, str) and x]
+        # 进程回环出错（受保护进程激活失败 / 系统不支持 / 启动超时）时，
+        # 用户看到的是「加了程序却没有正在增强」，必须把原因直接亮出来
+        err = _st_str(st, "boost_error")
+        if err:
+            self.live_lbl.setText("增强失败：" + err)
+            return
         if live:
             self.live_lbl.setText(
                 "正在增强：" + "、".join(self._display(n.lower()) for n in live))

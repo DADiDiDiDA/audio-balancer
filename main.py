@@ -171,6 +171,7 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
     was_muted = False
     last_out = None
     last_warn = None
+    last_boost_err = None
     last_switch_try = 0.0
     devices = {"inputs": [], "outputs": []}
     try:
@@ -249,6 +250,13 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 last_warn = warn
                 if warn:
                     log("设备提示：%s" % warn)
+            berr = engine.status.get("boost_error")
+            if berr != last_boost_err:
+                last_boost_err = berr
+                if berr:
+                    log("程序增强异常：%s" % berr)
+                elif engine.status.get("boosting"):
+                    log("程序增强已恢复")
 
             # 2) 配置热重载：UI 进程改了 config.json，核心必须跟上
             #    除了盯 mtime，还听界面发来的「立刻重连」事件：核心自己写配置
