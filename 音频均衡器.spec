@@ -5,6 +5,7 @@ datas = [('icon.ico', '.')]
 binaries = []
 hiddenimports = ['psutil', 'pystray', 'pystray._win32', 'ui_main', 'ipc',
                  'gui', 'theme', 'ui_kit', 'autostart', 'presets', 'procdesc',
+                 'procloop',
                  # Qt 界面（默认）：ui_main 在函数内 import，这里显式列出，
                  # 避免某天打包漏掉某个子模块导致「界面起不来只剩托盘」
                  'ui_qt', 'ui_qt.qt_win', 'ui_qt.qt_pages', 'ui_qt.qt_widgets',
