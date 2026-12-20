@@ -17,8 +17,11 @@
 """
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
+import sys
 import threading
+import time
 import uuid
 from collections import deque
 
@@ -39,6 +42,25 @@ _CAPTURE_IID = "{C8ADBD64-E71E-48A0-A4DE-185C395CD317}"   # IAudioCaptureClient
 _IID_IAUDIOCLIENT = None
 _MMDEVAPI = None
 _ACT_KEEP = []        # 激活期间必须保活的 ctypes 回调/参数对象（见 _activate）
+_MAX_KEEP = 64        # 超时未回调的最多保留这么多份，防止长期运行无界增长
+
+
+def _prune_act_keep():
+    """回收已回调完成的保活对象；超时未回调的只留最近 _MAX_KEEP 份。
+
+    每个条目末尾是 done 事件。回调走完（且调用方已释放 operation）后，Windows
+    不再持有这些对象，留着只是白占内存；反复启停程序时每轮都会激活一次，
+    必须有回收，否则这个列表会随使用时长线性增长。
+    """
+    for ent in list(_ACT_KEEP):
+        # 回调已完成，或超时已达 60s（Windows 不会再回调），都可以回收。
+        if len(ent) > 9 and (ent[8].is_set() or time.monotonic() - ent[9] > 60):
+            try:
+                _ACT_KEEP.remove(ent)
+            except ValueError:
+                pass
+    while len(_ACT_KEEP) > _MAX_KEEP:
+        _ACT_KEEP.pop(0)
 
 # 激活/采集相关的 COM 结构（与 audioclientactivationparams.h / audioclient.h 对齐）
 class _ComObj(ctypes.Structure):
@@ -170,28 +192,36 @@ def _activate(pid, timeout=2.0):
     pv.blob.pBlobData = ctypes.cast(ctypes.byref(params), ctypes.c_void_p)
     # Windows 还持有回调对象/参数指针期间，这些 ctypes 对象必须活着（别被 GC 回收，
     # 否则回调回来时调到已释放内存会直接崩）。每次激活留一份，量极小。
-    _ACT_KEEP.append((qi_cb, addref_cb, release_cb, done_cb, vtbl, obj, params, pv))
+    # done 事件保留在条目末尾，供 _prune_act_keep 判定何时可以回收。
+    keep = (qi_cb, addref_cb, release_cb, done_cb, vtbl, obj, params, pv,
+            done, time.monotonic())
+    _ACT_KEEP.append(keep)
     op = ctypes.c_void_p()
-    hr = _mmdevapi().ActivateAudioInterfaceAsync(
-        _LOOPBACK_DEVICE, ctypes.byref(_IID_IAUDIOCLIENT), ctypes.byref(pv),
-        ctypes.cast(ctypes.byref(obj), ctypes.c_void_p), ctypes.byref(op))
-    if hr != 0:
-        raise RuntimeError("ActivateAudioInterfaceAsync 失败 0x%08X" % (hr & 0xFFFFFFFF))
-    if not done.wait(timeout):
-        raise RuntimeError("进程回环激活超时")
-    if box["err"]:
-        raise RuntimeError("进程回环回调异常：%s" % box["err"])
-    if box["hr"] != 0:
-        raise RuntimeError("进程回环激活失败 HRESULT=0x%08X" % (box["hr"] & 0xFFFFFFFF))
-    if not box["ptr"]:
-        raise RuntimeError("进程回环激活没有返回接口")
-    # 回调完成后释放异步操作对象（vtbl[2]=Release）
     try:
-        if op.value:
-            _RELEASE_T(_vfn(op.value, 2, _RELEASE_T))(op)
-    except Exception:
-        pass
-    return int(box["ptr"])
+        hr = _mmdevapi().ActivateAudioInterfaceAsync(
+            _LOOPBACK_DEVICE, ctypes.byref(_IID_IAUDIOCLIENT), ctypes.byref(pv),
+            ctypes.cast(ctypes.byref(obj), ctypes.c_void_p), ctypes.byref(op))
+        if hr != 0:
+            raise RuntimeError("ActivateAudioInterfaceAsync 失败 0x%08X" % (hr & 0xFFFFFFFF))
+        if not done.wait(timeout):
+            raise RuntimeError("进程回环激活超时")
+        if box["err"]:
+            raise RuntimeError("进程回环回调异常：%s" % box["err"])
+        if box["hr"] != 0:
+            raise RuntimeError("进程回环激活失败 HRESULT=0x%08X" % (box["hr"] & 0xFFFFFFFF))
+        if not box["ptr"]:
+            raise RuntimeError("进程回环激活没有返回接口")
+        return int(box["ptr"])
+    finally:
+        # 回调完成后释放异步操作对象（vtbl[2]=Release）；超时场景 Windows
+        # 可能还持有对象，不在这里 Release，否则稍后回调会调已释放的接口。
+        if done.is_set():
+            try:
+                if op.value:
+                    _RELEASE_T(_vfn(op.value, 2, _RELEASE_T))(op)
+            except Exception:
+                pass
+        _prune_act_keep()
 
 
 class ProcessLoopback:
@@ -370,6 +400,87 @@ class ProcessLoopback:
                 pass
 
 
+# ---------------------------------------------------------------- 崩溃恢复
+# 进程被 taskkill /F 或崩溃时 boost.stop() 来不及跑，会话会一直静音。
+# 把「我们静音过谁」记到磁盘（与配置同目录），下次启动时先还原，避免
+# 游戏被永久静音而用户完全不知道为什么。
+_MUTE_STATE = "boost_mute_state.json"
+
+
+def _mute_state_path(config):
+    try:
+        return os.path.join(os.path.dirname(os.path.abspath(config.path)), _MUTE_STATE)
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), _MUTE_STATE)
+
+
+def _save_mute_state(config, muted):
+    """把当前静音记录写盘；记录为空就删掉状态文件。"""
+    try:
+        path = _mute_state_path(config)
+        if not muted:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return
+        folder = os.path.dirname(path) or "."
+        fd, tmp = None, None
+        try:
+            import tempfile
+            fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fd = None
+                json.dump({str(k): [int(v[0]), bool(v[1])]
+                           for k, v in muted.items()}, f)
+            os.replace(tmp, path)
+            tmp = None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _load_mute_state(config):
+    """读回上次遗留的静音记录（只关心「原来没静音」的那些）。"""
+    try:
+        with open(_mute_state_path(config), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        out = {}
+        for k, v in data.items():
+            try:
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    rec = (int(v[0]), bool(v[1]))
+                    if not rec[1]:          # 原来就是静音的不用还原
+                        out[str(k)] = rec
+            except Exception:
+                continue
+        return out
+    except Exception:
+        return {}
+
+
+def restore_leftover_mutes(config):
+    """启动时还原上次崩溃遗留的静音；成功清空状态文件。"""
+    saved = _load_mute_state(config)
+    if not saved:
+        return 0
+    restore_sessions(saved)
+    _save_mute_state(config, {})
+    return len(saved)
+
+
 # ---------------------------------------------------------------- 会话静音
 def _iter_sessions():
     try:
@@ -392,9 +503,27 @@ def _session_pid(s) -> int:
         return 0
 
 
-def mute_sessions(pids) -> dict:
-    """把 pids 的会话音量设为静音，返回 {pid: 原来的静音值}。
+def _session_key(s):
+    """会话标识：优先 InstanceIdentifier，与 muter._key 口径一致。"""
+    try:
+        v = s.InstanceIdentifier or ""
+    except Exception:
+        v = ""
+    if v:
+        return str(v)
+    try:
+        disp = s.DisplayName or ""
+    except Exception:
+        disp = ""
+    return (int(_session_pid(s)), str(disp))
 
+
+def mute_sessions(pids) -> dict:
+    """把 pids 的会话静音，返回 {会话标识: (pid, 原来的静音值)}。
+
+    必须按「会话」而不是按 pid 记：同一个游戏可能同时有主进程 + 启动器 +
+    反作弊多个音频会话，它们原本的静音状态可能不同。按 pid 记会被最后一个
+    会话覆盖，还原时把用户本来静音的会话解除、或把本来没静音的留成静音。
     找得到就静音；找不到（程序还没开会话）不算失败——下一轮 _sync 再静音。
     """
     want = {int(p) for p in pids if p}
@@ -412,20 +541,38 @@ def mute_sessions(pids) -> dict:
             was = bool(vol.GetMute())
             if not was:
                 vol.SetMute(1, None)
-            saved[pid] = was
+            saved[_session_key(s)] = (pid, was)
         except Exception:
             continue
     return saved
 
 
 def restore_sessions(saved) -> None:
-    """按 mute_sessions 的记录还原（只还原原来不是静音的那些）。"""
+    """按 mute_sessions 的记录还原（只还原原来不是静音的那些）。
+
+    会话标识变了（程序重开 / 音频引擎重建）时按 pid 兜底：只有该 pid
+    记录里「全部原本都静音」才保持静音，否则一律还原，避免误留静音。
+    """
     if not saved:
         return
+    by_pid = {}
+    for key, rec in saved.items():
+        try:
+            pid, was = int(rec[0]), bool(rec[1])
+        except Exception:
+            continue
+        by_pid.setdefault(pid, []).append(was)
     for s in _iter_sessions():
         try:
             pid = _session_pid(s)
-            if pid in saved and not saved[pid]:
+            rec = saved.get(_session_key(s))
+            if rec is not None:
+                was = bool(rec[1])
+            elif pid in by_pid:
+                was = all(by_pid[pid])
+            else:
+                continue
+            if not was:
                 s.SimpleAudioVolume.SetMute(0, None)
         except Exception:
             continue
@@ -485,11 +632,17 @@ class BoostManager:
         self.channels = int(channels)
         self._log = log or (lambda m: None)
         self._caps = {}       # pid -> {"pl": ProcessLoopback, "scale": float, "name": str, "tree": set}
-        self._muted = {}      # pid -> 原来是不是静音（False = 我们静音的，要还原）
+        self._muted = {}      # 会话标识 -> (pid, 原来是不是静音)（False = 我们静音的，要还原）
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
         self.error = ""
+
+    def _persist(self):
+        """把「我们静音过、将来要还原」的记录写盘（崩溃后下次启动能收回来）。"""
+        with self._lock:
+            owed = {k: rec for k, rec in self._muted.items() if not rec[1]}
+        _save_mute_state(self.config, owed)
 
     def names(self):
         """正在增强的程序名（给状态/界面）。"""
@@ -500,6 +653,11 @@ class BoostManager:
         if not available():
             self.error = "系统不支持进程级回环"
             return False
+        # 上次被强杀/崩溃时留下的静音先还原，否则游戏会一直没声音。
+        try:
+            restore_leftover_mutes(self.config)
+        except Exception:
+            pass
         self._thread = threading.Thread(target=self._run, name="BoostMgr", daemon=True)
         self._thread.start()
         return True
@@ -524,6 +682,15 @@ class BoostManager:
         except Exception:
             pass
         self._muted.clear()
+        try:
+            self._persist()          # 正常退出：清掉崩溃恢复用的记录
+        except Exception:
+            pass
+
+    def has_targets(self):
+        """是否有正在增强的目标（音频线程用，避免欠载时把增强音频一起丢掉）。"""
+        with self._lock:
+            return bool(self._caps)
 
     def take(self, frames):
         """音频线程调：取 frames 帧，各目标乘自己的比例相加；没有增强时返回 None。"""
@@ -583,7 +750,9 @@ class BoostManager:
             scale = min(150, pct) / 100.0
             low = str(name).strip().lower()
             for pid in find_pids(low):
-                if pid == os.getpid():        # 绝不采/静音自己
+                # 绝不采/静音自己：PyInstaller 的 bootloader 父进程与真进程
+                # 同名，两个都要跳过，否则「把自己加进名单」时父进程会被静音。
+                if pid in (os.getpid(), os.getppid()):
                     continue
                 want[pid] = (low, scale)
         return want
@@ -617,10 +786,14 @@ class BoostManager:
         saved = mute_sessions(tree)
         if self._stop.is_set():
             pl.stop(0.5)
-            restore_sessions({p: w for p, w in saved.items() if not w})
+            restore_sessions({k: rec for k, rec in saved.items() if not rec[1]})
             return
-        for p, was in saved.items():
-            self._muted.setdefault(p, was)
+        # 记录「会话标识 → (pid, 原静音值)」；setdefault 保证后续轮次
+        # 不会把首次记录的原状态覆盖成「我们静音后的 True」。
+        for key, rec in saved.items():
+            self._muted.setdefault(key, rec)
+        if saved:
+            self._persist()
         with self._lock:
             self._caps[pid] = {"pl": pl, "scale": float(scale), "name": name, "tree": tree}
         if saved or tree:
@@ -637,12 +810,13 @@ class BoostManager:
                 ent["pl"].stop(1.5)
             except Exception:
                 pass
-        # 不在任何现存目标树里的静音，还原
-        restore = {p: w for p, w in list(self._muted.items()) if p not in still}
+        # 不在任何现存目标树里的静音，还原（rec[0] 是 pid）
+        restore = {k: rec for k, rec in list(self._muted.items()) if rec[0] not in still}
         if restore:
             restore_sessions(restore)
             for p in restore:
                 self._muted.pop(p, None)
+            self._persist()
 
     def _ensure_muted(self):
         """新会话出现 / 静音被人改回去时补上；同时更新子进程树。"""
@@ -651,8 +825,13 @@ class BoostManager:
         for pid, ent in entries:
             tree = set(ent.get("tree") or ()) | tree_pids(pid)
             saved = mute_sessions(tree)
-            for p, was in saved.items():
-                self._muted.setdefault(p, was)
+            added = False
+            for key, rec in saved.items():
+                if key not in self._muted:
+                    self._muted[key] = rec
+                    added = True
+            if added:
+                self._persist()
             with self._lock:
                 if pid in self._caps:
                     self._caps[pid]["tree"] = tree
@@ -669,3 +848,7 @@ class BoostManager:
             self._caps.clear()
         restore_sessions(self._muted)
         self._muted.clear()
+        try:
+            self._persist()
+        except Exception:
+            pass

@@ -118,6 +118,81 @@ with mock.patch.object(procloop, "find_pids",
     want = mgr._desired()
 check("只算 >100% 的条目且倍率 1.5", want == {111: ("foo.exe", 1.5)}, want)
 check("没有增强时 take 返回 None", mgr.take(1600) is None)
+check("没有目标时 has_targets 为 False", mgr.has_targets() is False)
+mgr._caps[999] = {"pl": None, "scale": 1.5, "name": "foo", "tree": {999}}
+check("有目标时 has_targets 为 True", mgr.has_targets() is True)
+mgr._caps.clear()
+
+print("== 6) 会话静音按会话标识记原状态（同 pid 多会话） ==")
+
+
+class _Vol:
+    def __init__(self, muted):
+        self.muted = bool(muted)
+
+    def GetMute(self):
+        return 1 if self.muted else 0
+
+    def SetMute(self, v, _ctx=None):
+        self.muted = bool(v)
+
+
+class _Sess:
+    def __init__(self, pid, key, muted):
+        self.ProcessId = pid
+        self.Process = None
+        self.InstanceIdentifier = key
+        self.DisplayName = key
+        self.SimpleAudioVolume = _Vol(muted)
+
+
+s1, s2 = _Sess(111, "session-A", True), _Sess(111, "session-B", False)
+with mock.patch.object(procloop, "_iter_sessions", return_value=[s1, s2]):
+    saved = procloop.mute_sessions([111])
+    check("两个会话分别记录原静音值",
+          len(saved) == 2 and sorted(rec[1] for rec in saved.values()) == [False, True],
+          saved)
+    procloop.restore_sessions(saved)
+    check("原本静音的仍静音", s1.SimpleAudioVolume.muted is True)
+    check("原本未静音的被还原", s2.SimpleAudioVolume.muted is False)
+
+s3 = _Sess(111, "session-recreated", True)
+with mock.patch.object(procloop, "_iter_sessions", return_value=[s3]):
+    procloop.restore_sessions({"session-A": (111, True), "session-B": (111, False)})
+    check("会话标识变了按 pid 兜底还原",
+          s3.SimpleAudioVolume.muted is False)
+s4 = _Sess(111, "session-recreated", True)
+with mock.patch.object(procloop, "_iter_sessions", return_value=[s4]):
+    procloop.restore_sessions({"a": (111, True), "b": (111, True)})
+    check("原来全部静音的兜底仍保持静音", s4.SimpleAudioVolume.muted is True)
+
+print("== 7) 激活保活对象回收 ==")
+check("激活后 _ACT_KEEP 不留已完成条目",
+      len(procloop._ACT_KEEP) <= 1, len(procloop._ACT_KEEP))
+
+print("== 8) 崩溃恢复：静音状态落盘 / 启动还原 ==")
+c8 = config_mod.Config(path=os.path.join(tmp, "c8.json"))
+c8.set("program_boost_map", {"self.exe": 150}, force=True)
+mgr8 = procloop.BoostManager(c8)
+mgr8._muted["session-X"] = (4242, False)   # 我们静音的
+mgr8._muted["session-Y"] = (5151, True)    # 用户原本就静音的
+mgr8._persist()
+state8 = procloop._load_mute_state(c8)
+check("只把「我们静音的」写进恢复记录",
+      set(state8) == {"session-X"} and state8["session-X"] == (4242, False), state8)
+s8 = _Sess(4242, "session-X", True)
+with mock.patch.object(procloop, "_iter_sessions", return_value=[s8]):
+    n8 = procloop.restore_leftover_mutes(c8)
+check("启动还原遗留静音", n8 == 1 and s8.SimpleAudioVolume.muted is False)
+check("还原后状态文件被清掉", procloop._load_mute_state(c8) == {})
+# 自身与父进程（PyInstaller bootloader）不能被当成增强目标
+_self = os.path.basename(sys.executable)
+with mock.patch.object(procloop, "find_pids",
+                       side_effect=lambda n: [os.getpid(), os.getppid(), 999]
+                       if n == _self.lower() else []):
+    c8.set("program_boost_map", {_self: 150}, force=True)
+    check("自身与 bootloader 父进程被跳过",
+          procloop.BoostManager(c8)._desired() == {999: (_self.lower(), 1.5)})
 
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))

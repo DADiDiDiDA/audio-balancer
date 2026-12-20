@@ -494,6 +494,19 @@ check("乱写的音效被丢掉",
       c6.get("program_effect_map"))
 check("mute_note_map 类型坏保留默认", isinstance(c6.get("mute_note_map"), dict))
 
+# 老用户磁盘上已有 mute_note_map（v1.8.5 起），新增的中文备注必须能补进来，
+# 同时用户自己写过的（含显式清空）优先。
+p7 = os.path.join(tempfile.mkdtemp(prefix="ab_notemerge_"), "config.json")
+with open(p7, "w", encoding="utf-8") as _f:
+    json.dump({"mute_note_map": {"yuanshen.exe": "我自己的备注",
+                                 "starrail.exe": ""}}, _f)
+c7 = Config(p7)
+notes7 = c7.get("mute_note_map") or {}
+check("老配置用户备注不被覆盖", notes7.get("yuanshen.exe") == "我自己的备注")
+check("用户显式清空也算已有（不被默认值盖回）", notes7.get("starrail.exe") == "")
+check("新增中文备注补进老配置", notes7.get("bh3.exe") == "崩坏3"
+      and notes7.get("zenlesszonezero.exe") == "绝区零", notes7)
+
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")
 sys.exit(1 if FAIL else 0)

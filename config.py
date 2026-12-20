@@ -417,6 +417,16 @@ class Config:
                             v = _norm_boost_map(v)
                         elif k == "program_effect_map":
                             v = _norm_effect_map(v)
+                        elif k == "mute_note_map":
+                            # 这个键从 v1.8.5 起就存在：老用户磁盘上已有自己的
+                            # 备注表，直接替换默认值会让新增的中文名永远看不到。
+                            # 合并：磁盘上已有的键（含手写成空串的清空意图）优先，
+                            # 没写过的键用新版默认补齐。合并结果落盘后即为升级。
+                            merged = dict(DEFAULTS[k])
+                            for nk, nv in v.items():
+                                if isinstance(nv, str):
+                                    merged[str(nk or "").strip().lower()] = nv
+                            v = merged
                         if self._data.get(k) != v:
                             self._data[k] = v
                             changed = True

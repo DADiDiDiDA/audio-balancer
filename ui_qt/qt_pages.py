@@ -32,9 +32,11 @@ LOUD_BY_NAME = {n: spec for n, spec, _d in LOUD_PRESETS}
 LOUD_DESC = {n: d for n, _s, d in LOUD_PRESETS}
 EQ_BY_NAME = {n: spec for n, spec, _d in EQ_PRESETS}
 EQ_DESC = {n: d for n, _s, d in EQ_PRESETS}
-# 可绑定给「程序音效」的预设（不把「平直」「自定义」当音效，选「无」即可）
-EFFECT_CHOICES = tuple(n for n in ("枪战音效", "人声", "低音增强", "高频柔化")
-                       if n in EQ_BY_NAME)
+# 可绑定给「程序音效」的预设（不把「平直」「自定义」当音效，选「无」即可）。
+# 从预设表派生：以后新增音效预设会自动出现在下拉里，不必回来改这里。
+EFFECT_CHOICES = tuple(n for n, spec, _d in sorted(
+    (p for p in EQ_PRESETS if p[1] is not None and p[0] != "平直"),
+    key=lambda p: (p[0] != "枪战音效",)))
 # 进程名小写 → 原样大小写（VALORANT-Win64-Shipping.exe 这种显示用）
 _ORIG_CASE = {str(g).lower(): str(g)
               for g in (DEFAULTS.get("mute_games") or []) if isinstance(g, str)}

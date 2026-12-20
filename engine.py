@@ -935,9 +935,15 @@ class Engine:
                             item = q.get(timeout=0.05)
                         except queue.Empty:
                             state["underrun"] += 1
-                            # 不能硬切静音：从当前电平淡出，否则就是一声咔哒
-                            pl.play(guard.silence(blk).astype(np.float32))
-                            continue
+                            # 程序增强：主混音暂时没数据，但被提升的程序还在响时，
+                            # 不能把它的增强音频一起丢掉——用零块走正常链路，让
+                            # 下方的 boost.take() 有机会把它混进来。没有增强目标
+                            # 时仍走原来的 silence 淡出，避免欠载处的阶跃咔哒。
+                            if boost is not None and boost.has_targets():
+                                item = (zeros, False)
+                            else:
+                                pl.play(guard.silence(blk).astype(np.float32))
+                                continue
                         # 采集端会显式标出「这块之前丢过块」→ 接缝必然不连续
                         if isinstance(item, tuple):
                             block, gap = item

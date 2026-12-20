@@ -872,3 +872,24 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   移除、boosting 显示、恢复默认）；`verify_persist.py` 增第 24 段（默认/归一化/中文备注/读盘夹值）；
   新建 `verify_program_boost.py`（预设/前台切 EQ/muter 前景更新/回环读写/BoostManager `_desired`/take）。
 - 回归全绿：`verify_program_boost` 20/20、`verify_qt_ui` 83/83、`verify_persist` 101/101，其余既有脚本不变通过。
+
+## v1.10.17 补记：程序增强六轮核查
+
+- **激活保活回收**：`_ACT_KEEP` 条目末尾带 `done` 事件和创建时间，`_prune_act_keep()` 回收
+  已回调完成或超时 60 秒的条目（上限 64）；`_activate()` 的 `finally` 里释放 operation 并回收。
+- **静音按会话记**：`mute_sessions()` 返回 `{InstanceIdentifier: (pid, 原静音值)}`，
+  `restore_sessions()` 按标识精确还原，标识变了（进程重开）按 pid 兜底：
+  只有该 pid 记录里「全部原本都静音」才保持静音，否则一律还原。
+  `BoostManager._muted` 同格式，`_drop` 用 `rec[0]` 比 pid 树。
+- **欠载不丢增强**：播放线程 `queue.Empty` 分支若 `boost.has_targets()` 为真，
+  用零块继续走 DSP（下方 `boost.take()` 会混入增强音频），否则才 `guard.silence()` 淡出。
+- **老配置备注合并**：`Config.load()` 对 `mute_note_map` 做「默认值先铺底、磁盘已有键覆盖」，
+  用户显式清空（空串）也算已有，不被默认值盖回。
+- **音效选项派生**：`EFFECT_CHOICES` 从 `EQ_PRESETS` 里 spec 非 None 且非「平直」的项生成，
+  枪战音效排在最前；新增预设自动进下拉。
+- **崩溃恢复**：`boost_mute_state.json`（与 config 同目录）记录 `{会话标识: [pid, 原静音值]}`，
+  `_persist()` 在静音发生/还原/收工时更新；`BoostManager.start()` 先 `restore_leftover_mutes()`
+  还原上次遗留，避免 taskkill /F 后游戏被永久静音。原子写（mkstemp + replace）。
+- **自身进程**：`_desired()` 跳过 `os.getpid()` 与 `os.getppid()`（PyInstaller bootloader 父进程）。
+- 验证：`verify_program_boost` 32/32、`verify_persist` 104/104、`verify_qt_ui` 83/83，
+  `verify_rdp` / `verify_device_switch` / `verify_engine` 全通过。
