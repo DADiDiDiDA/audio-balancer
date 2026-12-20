@@ -60,9 +60,9 @@ def main():
 
     print("== 1) 窗口与五页 ==")
     check("窗口是自绘无边框", bool(win.windowFlags() & Qt.FramelessWindowHint))
-    check("五个导航项", len(win.nav_group) == 5, len(win.nav_group))
-    check("页面栈五页", win.stack.count() == 5, win.stack.count())
-    for key in ("loudness", "eq", "mute", "device", "about"):
+    check("六个导航项", len(win.nav_group) == 6, len(win.nav_group))
+    check("页面栈六页", win.stack.count() == 6, win.stack.count())
+    for key in ("loudness", "eq", "mute", "program", "device", "about"):
         win._on_nav(key)
         app.processEvents()
         check("切到 %s 页" % key, win.page_title.text() != "" and
@@ -141,6 +141,49 @@ def main():
           "newgame.exe" not in (cfg.get("mute_fg_map") or {}),
           cfg.get("mute_fg_map"))
 
+    print("\n== 4.5) 程序增强页：单程序提升音量 / 音效 ==")
+    win._on_nav("program")
+    for _ in range(3):
+        app.processEvents()
+    pg = win.page_program
+    pg.sync_from_config()
+    check("默认名单含无畏契约", "valorant-win64-shipping.exe" in pg._names(), pg._names())
+    check("显示名还原原始大小写",
+          pg._display("valorant-win64-shipping.exe") == "VALORANT-Win64-Shipping.exe",
+          pg._display("valorant-win64-shipping.exe"))
+    pg._select("valorant-win64-shipping.exe")
+    check("选中后显示详情面板", pg.pick_card.isVisibleTo(win) and "选中" in pg.pick_lbl.text())
+    check("步进器显示默认 150", abs(pg.st_boost.fvalue() - 150) < 0.01, pg.st_boost.fvalue())
+    check("下拉显示默认 枪战音效", pg.cb_fx.value() == "枪战音效", pg.cb_fx.value())
+    pg.st_boost.setFValue(120, emit=True)
+    check("调提升音量写进 program_boost_map",
+          (cfg.get("program_boost_map") or {}).get("valorant-win64-shipping.exe") == 120,
+          cfg.get("program_boost_map"))
+    check("行内百分比跟着变", any(r.boost_lbl.text() == "120%" for r in pg._rows))
+    pg.cb_fx.set_value("人声", emit=True)
+    check("换音效写进 program_effect_map",
+          (cfg.get("program_effect_map") or {}).get("valorant-win64-shipping.exe") == "人声",
+          cfg.get("program_effect_map"))
+    pg.cb_fx.set_value("", emit=True)
+    check("音效选「无」删掉条目",
+          "valorant-win64-shipping.exe" not in (cfg.get("program_effect_map") or {}))
+    pg.new_edit.setText(r"C://Games//NewBoost.exe")
+    pg._add_program()
+    check("添加时把路径截成进程名",
+          (cfg.get("program_boost_map") or {}).get("newboost.exe") == 150,
+          cfg.get("program_boost_map"))
+    pg._remove_program("newboost.exe")
+    check("移除后两个 map 都清掉",
+          "newboost.exe" not in (cfg.get("program_boost_map") or {})
+          and "newboost.exe" not in (cfg.get("program_effect_map") or {}))
+    pg.sync({"boosting": ["valorant-win64-shipping.exe"]})
+    check("状态里有正在增强就显示", "正在增强" in pg.live_lbl.text(), pg.live_lbl.text())
+    pg._reset_defaults()
+    check("恢复默认回到 150% + 枪战音效",
+          (cfg.get("program_boost_map") or {}).get("valorant-win64-shipping.exe") == 150
+          and (cfg.get("program_effect_map") or {}).get("valorant-win64-shipping.exe")
+          == "枪战音效")
+
     print("\n== 5) 设备页：下拉 / 缓冲 ==")
     dev = win.page_device
     dev.st_block.setFValue(20, emit=True)
@@ -182,7 +225,7 @@ def main():
         except Exception as exc:
             ok = False
             print("    异常：", exc)
-    check("五页 sync 都正常", ok)
+    check("各页 sync 都正常", ok)
     # 侧栏由 _poll 定时器驱动，页面 sync 不碰它。测试不能靠「定时器碰巧在检查前
     # 跑过一轮」这种时序运气——显式喂一次假状态，否则机器忙时稳定失败
     win._update_side_status(fake)

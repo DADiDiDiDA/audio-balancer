@@ -413,6 +413,8 @@ def main():
     log("运行在%s" % session.describe())
     engine = Engine(config)
     muter = Muter(config)
+    # 前台程序绑定的音效：引擎每块都问一次当前前台（自动静音模块一直在更新）
+    engine.set_foreground_getter(lambda: muter.foreground)
     guard = DeviceGuard(config, engine, on_event=log, log=log)
     stop = threading.Event()
 

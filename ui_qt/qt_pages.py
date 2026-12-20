@@ -32,6 +32,12 @@ LOUD_BY_NAME = {n: spec for n, spec, _d in LOUD_PRESETS}
 LOUD_DESC = {n: d for n, _s, d in LOUD_PRESETS}
 EQ_BY_NAME = {n: spec for n, spec, _d in EQ_PRESETS}
 EQ_DESC = {n: d for n, _s, d in EQ_PRESETS}
+# 可绑定给「程序音效」的预设（不把「平直」「自定义」当音效，选「无」即可）
+EFFECT_CHOICES = tuple(n for n in ("枪战音效", "人声", "低音增强", "高频柔化")
+                       if n in EQ_BY_NAME)
+# 进程名小写 → 原样大小写（VALORANT-Win64-Shipping.exe 这种显示用）
+_ORIG_CASE = {str(g).lower(): str(g)
+              for g in (DEFAULTS.get("mute_games") or []) if isinstance(g, str)}
 
 
 # ---------------------------------------------------------------- 小工具
@@ -279,6 +285,90 @@ class ProgRow(QWidget):
                                   1.0 if self._active else 0.30))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(QPointF(14, 17), 3.5, 3.5)
+        painter.end()
+        super().paintEvent(e)
+
+
+class EnhRow(QWidget):
+    """程序增强名单的一行：名称 + 说明 + 提升音量 + 音效 + 移除。"""
+
+    clicked = Signal(str)
+    removed = Signal(str)
+
+    def __init__(self, key: str, name: str, desc: str, pct: str, fx: str, parent=None):
+        super().__init__(parent)
+        self.key = key
+        self.name = name
+        self._sel = False
+        self._hover = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(34)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 0, 8, 0)
+        lay.setSpacing(10)
+
+        self.name_lbl = _elide_lbl(name, 12, "text")
+        self.name_lbl.setToolTip(name)
+        lay.addWidget(self.name_lbl, 4)
+        self.desc_lbl = _elide_lbl(desc or "", 11, "text_muted")
+        self.desc_lbl.setToolTip(desc or "")
+        lay.addWidget(self.desc_lbl, 3)
+        self.boost_lbl = _lbl(pct, 11, "text_dim")
+        self.boost_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.boost_lbl.setFixedWidth(72)
+        self.boost_lbl.setToolTip("额外提升音量（100% 为不提升）")
+        lay.addWidget(self.boost_lbl, 0)
+        self.fx_lbl = _lbl(fx, 11, "text_dim")
+        self.fx_lbl.setFixedWidth(84)
+        self.fx_lbl.setToolTip("该程序在前台时自动套用的 EQ 预设")
+        lay.addWidget(self.fx_lbl, 0)
+
+        self.del_btn = QPushButton("移除")
+        self.del_btn.setObjectName("sm")
+        self.del_btn.setCursor(Qt.PointingHandCursor)
+        self.del_btn.setFixedSize(52, 28)
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(11)
+        self.del_btn.setFont(f)
+        self.del_btn.clicked.connect(lambda: self.removed.emit(self.key))
+        lay.addWidget(self.del_btn, 0)
+
+    def set_boost(self, text: str) -> None:
+        self.boost_lbl.setText(text)
+
+    def set_fx(self, text: str) -> None:
+        self.fx_lbl.setText(text)
+
+    def set_selected(self, on: bool) -> None:
+        if on != self._sel:
+            self._sel = on
+            self.update()
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit(self.key)
+        super().mousePressEvent(e)
+
+    def paintEvent(self, e):
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0, 1, 0, -1)
+        if self._sel or self._hover:
+            path = QPainterPath()
+            path.addRoundedRect(r, 8, 8)
+            painter.fillPath(path, qc_alpha(p.accent if self._sel else p.text,
+                                            0.13 if self._sel else 0.05))
         painter.end()
         super().paintEvent(e)
 
@@ -947,7 +1037,7 @@ class MutePage(Page):
         self.pick_card = Card(padding=12)
         ph = QHBoxLayout()
         ph.setSpacing(10)
-        self.pick_lbl = _lbl("未选中任何程序", 11, "text_muted")
+        self.pick_lbl = _elide_lbl("未选中任何程序", 11, "text_muted")
         ph.addWidget(self.pick_lbl, 1)
         self.st_pick = FloatStepper(100, 0, 100, 5, "%", 104, scale=1,
                                     fmt=lambda v: "%.0f%%" % v)
@@ -1229,6 +1319,318 @@ class MutePage(Page):
         if procs != self._last_procs:
             self._last_procs = procs
             self._rebuild_procs()
+
+
+# ---------------------------------------------------------------- 程序增强
+class ProgramPage(Page):
+    """单程序增强：额外提升音量（进程级回环）+ 前台自动套用音效预设。"""
+
+    def __init__(self, host):
+        super().__init__(host)
+        self._sel = ""
+        self._rows: list[EnhRow] = []
+        self._build()
+        self.v.addStretch(1)
+        self.sync_from_config()
+
+    # ---------- 数据 ----------
+    def _boost_map(self) -> dict:
+        m = self.cfg.get("program_boost_map")
+        return dict(m) if isinstance(m, dict) else {}
+
+    def _effect_map(self) -> dict:
+        m = self.cfg.get("program_effect_map")
+        return dict(m) if isinstance(m, dict) else {}
+
+    def _names(self) -> list:
+        keys = set()
+        keys.update(str(k).lower() for k in self._boost_map())
+        keys.update(str(k).lower() for k in self._effect_map())
+        return sorted(keys, key=str.lower)
+
+    @staticmethod
+    def _display(key: str) -> str:
+        return _ORIG_CASE.get(key, key)
+
+    def _desc_of(self, low: str, info: dict) -> str:
+        notes = self.cfg.get("mute_note_map")
+        notes = notes if isinstance(notes, dict) else {}
+        desc = str(notes.get(low, "") or "").strip()
+        if not desc:
+            desc = str((info.get(low) or {}).get("text", "") or "")
+        if desc == "未运行" or desc == low:
+            desc = ""
+        return desc[:40]
+
+    # ---------- 构建 ----------
+    def _build(self):
+        self.v.addWidget(self.head(
+            "给单个程序单独加音量、换音色：只处理它自己的声音（进程级回环），"
+            "其它程序不受影响。需要 Windows 10 2004+ / Win11。"))
+
+        self.group("程序增强")
+        card = Card(padding=14)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.addWidget(_lbl("增强的程序", 12, "text", bold=True), 0)
+        self.badge = Badge("0 个", "text_muted")
+        head.addWidget(self.badge, 0)
+        head.addStretch(1)
+        self.live_lbl = _elide_lbl("", 11, "text_muted")
+        head.addWidget(self.live_lbl, 0)
+        btn_reset = QPushButton("恢复默认")
+        btn_reset.setObjectName("ghost")
+        btn_reset.setCursor(Qt.PointingHandCursor)
+        btn_reset.setFixedHeight(32)
+        btn_reset.clicked.connect(self._reset_defaults)
+        head.addWidget(btn_reset, 0)
+        card.lay.addLayout(head)
+
+        hint = _lbl("点一行选中后，在下方设「提升音量」100~150% 与「音效」"
+                    "（该程序在前台时自动套用的 EQ 预设，切走恢复你原本的 EQ）。",
+                    11, "text_muted", wrap=True)
+        card.lay.addWidget(hint)
+
+        # 列标题：与每行相同的列宽，读起来不费劲
+        cap = QWidget()
+        ch = QHBoxLayout(cap)
+        ch.setContentsMargins(12, 0, 8, 0)
+        ch.setSpacing(10)
+        ch.addWidget(_lbl("进程名", 10, "text_muted"), 4)
+        ch.addWidget(_lbl("说明", 10, "text_muted"), 3)
+        c3 = _lbl("提升", 10, "text_muted")
+        c3.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        c3.setFixedWidth(72)
+        ch.addWidget(c3, 0)
+        c4 = _lbl("音效", 10, "text_muted")
+        c4.setFixedWidth(84)
+        ch.addWidget(c4, 0)
+        c5 = QWidget()
+        c5.setFixedWidth(52)
+        ch.addWidget(c5, 0)
+        card.lay.addWidget(cap)
+
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setFixedHeight(216)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        self.list_lay = QVBoxLayout(inner)
+        self.list_lay.setContentsMargins(0, 0, 0, 0)
+        self.list_lay.setSpacing(2)
+        self.list_lay.addStretch(1)
+        area.setWidget(inner)
+        card.lay.addWidget(area)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.new_edit = QLineEdit()
+        self.new_edit.setPlaceholderText("进程名，或直接粘贴 exe 路径（如 VALORANT-Win64-Shipping.exe）")
+        self.new_edit.setFixedHeight(34)
+        self.new_edit.returnPressed.connect(self._add_program)
+        bottom.addWidget(self.new_edit, 1)
+        btn_add = QPushButton("添加")
+        btn_add.setFixedHeight(34)
+        btn_add.setCursor(Qt.PointingHandCursor)
+        btn_add.clicked.connect(self._add_program)
+        bottom.addWidget(btn_add, 0)
+        self.btn_del = QPushButton("删除选中")
+        self.btn_del.setObjectName("ghost")
+        self.btn_del.setFixedHeight(34)
+        self.btn_del.setCursor(Qt.PointingHandCursor)
+        self.btn_del.clicked.connect(self._del_selected)
+        self.btn_del.setEnabled(False)
+        bottom.addWidget(self.btn_del, 0)
+        card.lay.addLayout(bottom)
+        self.v.addWidget(card)
+
+        # 选中后的详细设置
+        self.pick_card = Card(padding=12)
+        ph = QHBoxLayout()
+        ph.setSpacing(10)
+        self.pick_lbl = _elide_lbl("未选中任何程序", 11, "text_muted")
+        ph.addWidget(self.pick_lbl, 1)
+        ph.addWidget(_lbl("提升音量", 11, "text_muted"), 0)
+        self.st_boost = FloatStepper(100, 100, 150, 5, "%", 104, scale=1,
+                                     fmt=lambda v: "%.0f%%" % v)
+        self.st_boost.fChanged.connect(self._on_boost)
+        ph.addWidget(self.st_boost, 0)
+        ph.addWidget(_lbl("音效", 11, "text_muted"), 0)
+        items = [("", "无")] + [(n, n) for n in EFFECT_CHOICES]
+        self.cb_fx = ThemedCombo(items, "", width=126)
+        self.cb_fx.changed.connect(self._on_fx)
+        ph.addWidget(self.cb_fx, 0)
+        self.pick_card.lay.addLayout(ph)
+        self.pick_card.setVisible(False)
+        self.v.addWidget(self.pick_card)
+
+    # ---------- 名单 ----------
+    def _rebuild_list(self):
+        while self.list_lay.count() > 1:
+            item = self.list_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self._rows = []
+        names = self._names()
+        info = {}
+        if names:
+            try:
+                info = procdesc.describe(names, cache_dir=os.path.dirname(self.cfg.path))
+            except Exception:
+                info = {}
+        bm = self._boost_map()
+        fm = self._effect_map()
+        for low in names:
+            try:
+                pct = int(bm.get(low, 100))
+            except Exception:
+                pct = 100
+            fx = str(fm.get(low, "") or "")
+            row = EnhRow(low, self._display(low), self._desc_of(low, info),
+                         f"{pct}%", fx or "—")
+            row.clicked.connect(self._select)
+            row.removed.connect(self._remove_program)
+            row.set_selected(low == self._sel)
+            self.list_lay.insertWidget(self.list_lay.count() - 1, row)
+            self._rows.append(row)
+        self.badge.setText(f"{len(names)} 个")
+        if not names:
+            empty = _lbl("还没有增强的程序：在下面填进程名点「添加」，"
+                         "或点「恢复默认」放进无畏契约 150% + 枪战音效。",
+                         11, "text_muted", wrap=True)
+            empty.setContentsMargins(12, 8, 12, 8)
+            self.list_lay.insertWidget(0, empty)
+        self._sync_pick()
+
+    def _select(self, key: str):
+        low = str(key or "").lower()
+        self._sel = low if self._sel != low else ""
+        for r in self._rows:
+            r.set_selected(r.key == self._sel)
+        self._sync_pick()
+
+    def _sync_pick(self):
+        key = self._sel
+        if key not in self._names():
+            self._sel = ""
+            key = ""
+        self.pick_card.setVisible(bool(key))
+        self.btn_del.setEnabled(bool(key))
+        if not key:
+            return
+        picked = f"选中：{self._display(key)}"
+        self.pick_lbl.setText(picked)
+        self.pick_lbl.setToolTip(picked)
+        self._loading = True
+        try:
+            try:
+                pct = int(self._boost_map().get(key, 100))
+            except Exception:
+                pct = 100
+            self.st_boost.setFValue(max(100, min(150, pct)))
+            fx = str(self._effect_map().get(key, "") or "")
+            self.cb_fx.set_value(fx if fx in EFFECT_CHOICES else "")
+        finally:
+            self._loading = False
+
+    # ---------- 操作 ----------
+    def _on_boost(self, v: float):
+        if self._loading or not self._sel:
+            return
+        key = self._sel
+        pct = max(100, min(150, int(round(float(v)))))
+        bm = self._boost_map()
+        bm[key] = pct
+        self.cfg.set("program_boost_map", bm)
+        for r in self._rows:
+            if r.key == key:
+                r.set_boost(f"{pct}%")
+
+    def _on_fx(self, name: str):
+        if self._loading or not self._sel:
+            return
+        key = self._sel
+        fm = self._effect_map()
+        if name:
+            fm[key] = name
+        else:
+            fm.pop(key, None)
+        self.cfg.set("program_effect_map", fm)
+        for r in self._rows:
+            if r.key == key:
+                r.set_fx(name or "—")
+
+    def _add_program(self):
+        name = (self.new_edit.text() or "").strip().strip('"')
+        if not name:
+            return
+        if "\\" in name or "/" in name:
+            name = os.path.basename(name.replace("\\", "/"))
+        low = name.lower()
+        if low in self._names():
+            self.host.notify(f"「{name}」已经在增强名单里了", ok=False)
+            return
+        bm = self._boost_map()
+        bm[low] = 150
+        self.cfg.set("program_boost_map", bm)
+        self.new_edit.clear()
+        self._sel = low
+        self._rebuild_list()
+        self._sync_pick()
+        self.host.notify(f"已添加 {name}（默认提升 150%，可调）")
+
+    def _remove_program(self, key: str):
+        low = str(key or "").lower()
+        bm = self._boost_map()
+        fm = self._effect_map()
+        changed = False
+        if low in bm:
+            bm.pop(low, None)
+            changed = True
+        if low in fm:
+            fm.pop(low, None)
+            changed = True
+        if changed:
+            self.cfg.set("program_boost_map", bm)
+            self.cfg.set("program_effect_map", fm)
+        if self._sel == low:
+            self._sel = ""
+        self._rebuild_list()
+
+    def _del_selected(self):
+        if self._sel:
+            self._remove_program(self._sel)
+
+    def _reset_defaults(self):
+        self.cfg.set("program_boost_map", dict(DEFAULTS.get("program_boost_map") or {}))
+        self.cfg.set("program_effect_map", dict(DEFAULTS.get("program_effect_map") or {}))
+        self._sel = ""
+        self._rebuild_list()
+        self.host.notify("已恢复默认：无畏契约 150% + 枪战音效")
+
+    # ---------- 同步 ----------
+    def sync_from_config(self):
+        self._loading = True
+        try:
+            pass
+        finally:
+            self._loading = False
+        self._rebuild_list()
+
+    def sync(self, st: dict):
+        names = self._names()
+        live = [x for x in _st_list(st, "boosting") if isinstance(x, str) and x]
+        if live:
+            self.live_lbl.setText(
+                "正在增强：" + "、".join(self._display(n.lower()) for n in live))
+        elif names:
+            self.live_lbl.setText("未检测到正在增强的程序")
+        else:
+            self.live_lbl.setText("")
 
 
 # ---------------------------------------------------------------- 音频设备

@@ -125,7 +125,41 @@ DEFAULTS = {
     # 单程序前台音量：{进程名小写: 0..1}；没有条目 = 用默认值
     "mute_fg_map": {},
     # 单程序备注：{进程名小写: 说明}；只用于界面上「这行是什么程序」
-    "mute_note_map": {},
+    # 默认给常见游戏填好中文名（进程名要小写）；含义不明的留空，用户自己补。
+    "mute_note_map": {
+        "yuanshen.exe": "原神",
+        "bh3.exe": "崩坏3",
+        "starrail.exe": "崩坏：星穹铁道",
+        "zenlesszonezero.exe": "绝区零",
+        "endfield.exe": "明日方舟：终末地",
+        "langrisser.exe": "梦幻模拟战",
+        "mecharashi.exe": "钢岚",
+        "tdj.exe": "天地劫：幽城再临",
+        "dragonheir.exe": "龙息：神寂",
+        "warframe.x64.exe": "星际战甲",
+        "valorant-win64-shipping.exe": "无畏契约",
+        "雷索纳斯.exe": "雷索纳斯",
+        "watcher of realms.exe": "潮汐守望者",
+        "mumunxdevice.exe": "MuMu模拟器",
+        "mumuplayer.exe": "MuMu模拟器",
+        "ragnarokx.exe": "仙境传说RO：新启航",
+        "arknights.exe": "明日方舟",
+        "lumin.exe": "绿梦：时空之声",
+        "petitplanet.exe": "星布谷地",
+        "soc.exe": "铃兰之剑",
+        "silverpalaceclient-win64-shipping.exe": "白银之城",
+        "gameue_cpp-win64-shipping.exe": "伊瑟·重启日",
+        "ywzh.exe": "遗忘之海",
+    },
+    # ---- 程序增强（单程序）----
+    # 单程序额外提升音量（%）：{进程名小写: 100..150}；100 = 只登记不放大。
+    # 实现：用 Windows 进程级回环（Application Loopback）单独采该程序的音频，
+    # 把它从主混音里静音（SetMute，避免重复出声）后按比例混回主链路——只影响它。
+    # 默认把无畏契约（VALORANT）提到 150%。
+    "program_boost_map": {"valorant-win64-shipping.exe": 150},
+    # 单程序音效：{进程名小写: EQ 预设名}。该程序在前台时自动套用这个 EQ 预设，
+    # 离开前台恢复原本的 EQ 设置（不改你那套 eq_gains）。默认无畏契约 = 枪战音效。
+    "program_effect_map": {"valorant-win64-shipping.exe": "枪战音效"},
     "mute_games": [
         "YuanShen.exe", "BH3.exe", "StarRail.exe", "ZenlessZoneZero.exe",
         "Endfield.exe", "Langrisser.exe", "Mecharashi.exe", "TDJ.exe",
@@ -178,6 +212,48 @@ def _norm_eq_gains(value):
         if x != x or x in (float("inf"), float("-inf")):
             continue
         out[i] = max(-EQ_GAIN_LIMIT, min(EQ_GAIN_LIMIT, x))
+    return out
+
+
+BOOST_MIN = 100
+BOOST_MAX = 150
+
+
+def _norm_boost_map(value):
+    """program_boost_map 归一化：只留 100..150 的整数百分比，键转小写。
+
+    手改坏的值（字符串 / 数组 / 越界 / NaN）夹回或丢弃；100 = 只登记不放大。
+    """
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for k, v in value.items():
+        name = str(k or "").strip().lower()
+        if not name or isinstance(v, bool):
+            continue
+        try:
+            n = int(round(float(v)))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        out[name] = max(BOOST_MIN, min(BOOST_MAX, n))
+    return out
+
+
+def _norm_effect_map(value):
+    """program_effect_map 归一化：值必须是 EQ 预设表里真实存在（非「自定义」）的名字。"""
+    try:
+        from presets import EQ_PRESETS
+        valid = {n for n, spec, _d in EQ_PRESETS if spec is not None}
+    except Exception:
+        valid = set()
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for k, v in value.items():
+        name = str(k or "").strip().lower()
+        v = v.strip() if isinstance(v, str) else ""
+        if name and v in valid:
+            out[name] = v
     return out
 
 
@@ -337,6 +413,10 @@ class Config:
                             continue
                         if k == "eq_gains":
                             v = _norm_eq_gains(v)
+                        if k == "program_boost_map":
+                            v = _norm_boost_map(v)
+                        elif k == "program_effect_map":
+                            v = _norm_effect_map(v)
                         if self._data.get(k) != v:
                             self._data[k] = v
                             changed = True

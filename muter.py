@@ -308,6 +308,9 @@ class Muter:
             self._last_meter = now
             self._meter_round(now)
 
+        # 前台程序每轮都更新（程序音效靠它判断「该程序在前台时」），
+        # 绝不能放在 mute_enabled 提前返回之后 —— 关掉自动静音时它就停更了。
+        self.foreground, self._fg_pid = foreground_info()
         cfg = self.config.snapshot()
         if not cfg.get("mute_enabled", True):
             # _orig 非空也要还原：只判断 _vol 时，会话标识变化后 _vol 已清、
@@ -330,7 +333,6 @@ class Muter:
 
         games = {str(g).lower() for g in (cfg.get("mute_games") or [])}
         ignore = {str(g).lower() for g in (cfg.get("mute_ignore") or [])}
-        self.foreground, self._fg_pid = foreground_info()
         self.in_game = bool(games) and self.foreground in games
         mute_bg_listed = bool(cfg.get("mute_listed_in_background", True))
         # 前台是否丢掉用户手动音量、直接写成固定值

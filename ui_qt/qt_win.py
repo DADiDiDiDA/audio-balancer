@@ -26,13 +26,15 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QHBoxLayout, QLab
 import ipc
 from presets import APP_TITLE, VERSION
 from .qt_backdrop import BACKDROP
-from .qt_pages import AboutPage, DevicePage, EqPage, LoudnessPage, MutePage
+from .qt_pages import (AboutPage, DevicePage, EqPage, LoudnessPage, MutePage,
+                       ProgramPage)
 from .qt_theme import THEME, build_qss, qc, rgba, tint
 from .qt_widgets import NavButton, Toast
 
 NAV = [("loudness", "volume", "响度均衡"),
        ("eq", "eq", "频率均衡"),
        ("mute", "mute", "自动静音"),
+       ("program", "rocket", "程序增强"),
        ("device", "audio", "音频设备"),
        ("about", "info", "关于")]
 NAV_ORDER = [k for k, _i, _t in NAV]
@@ -315,10 +317,11 @@ class MainWindow(QWidget):
         self.page_loud = LoudnessPage(self)
         self.page_eq = EqPage(self)
         self.page_mute = MutePage(self)
+        self.page_program = ProgramPage(self)
         self.page_device = DevicePage(self)
         self.page_about = AboutPage(self)
         self.pages = [self.page_loud, self.page_eq, self.page_mute,
-                      self.page_device, self.page_about]
+                      self.page_program, self.page_device, self.page_about]
         for p in self.pages:
             self.stack.addWidget(p)
 

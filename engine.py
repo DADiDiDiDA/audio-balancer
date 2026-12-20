@@ -31,9 +31,11 @@ from pycaw.pycaw import AudioSession, AudioUtilities  # noqa: F401
 import soundcard as sc
 
 import session
+import procloop
 from dsp import (ClickGuard, DcBlocker, GraphicEQ, TruePeakLimiter,
                  downmix_to_stereo)
 from loudness import KWeighting, SlidingLUFS
+from presets import EQ_PRESET_MAP
 from wasapi_raw import RawPlayer
 
 SR = 48000
@@ -442,13 +444,38 @@ class Engine:
         self._q = None
         # 诊断用：设置为 callable(x, y) 可拿到「采集到的输入」与「即将送出的输出」
         self.tap = None
+        # 当前前台进程名（小写）的读取函数：main 把自动静音模块的 foreground 接进来，
+        # 用来在前台程序绑定了音效时自动套用 EQ 预设。
+        self._fg_getter = None
         self.status = {
             "running": False, "error": None, "paused": None,
             "lufs": -70.0, "gain_db": 0.0, "pre_db": 0.0,
             "input": "-", "output": "-", "out_mode": "-",
             "underrun": 0, "buffered": 0, "waiting": False, "win_vol": 1.0,
-            "out_tp_db": None, "out_gr_db": 0.0,
+            "out_tp_db": None, "out_gr_db": 0.0, "boosting": [],
         }
+
+    def set_foreground_getter(self, fn) -> None:
+        """由 main 接上「当前前台进程名（小写）」（自动静音模块一直在更新它）。"""
+        self._fg_getter = fn
+
+    def _eq_targets(self, cfg):
+        """这一块该用哪套 EQ：前台程序绑定了音效就套用它的预设，否则按用户配置。
+
+        前台判断来自 muter.foreground（GetForegroundWindow 的进程名）。
+        只在前台时切过去；切走就回到用户原本的 eq_gains / eq_enabled。
+        """
+        fx = cfg.get("program_effect_map")
+        if isinstance(fx, dict) and self._fg_getter is not None:
+            try:
+                fg = str(self._fg_getter() or "").lower()
+            except Exception:
+                fg = ""
+            name = fx.get(fg) if fg else None
+            spec = EQ_PRESET_MAP.get(name) if isinstance(name, str) else None
+            if spec is not None:
+                return spec, True
+        return cfg.get("eq_gains"), cfg.get("eq_enabled", False)
 
     # ---------- 设备 ----------
     def list_devices(self):
@@ -717,8 +744,8 @@ class Engine:
         # 顺序有讲究：响度均衡看到的就是用户听到的音色，否则把低频提上来以后
         # 测到的还是提升前的响度，AGC 会把整体再压下去，表现为「EQ 一开就变小」。
         eq = GraphicEQ(SR, CHANNELS)
-        eq.set_targets(cfg.get("eq_gains"), cfg.get("eq_enabled", False),
-                       cfg.get("passthrough", False))
+        _eg, _ee = self._eq_targets(cfg)
+        eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
         eq.reset()
 
         state = {"gain": 0.0, "lufs": -70.0, "underrun": 0, "warm": 0.0,
@@ -751,6 +778,18 @@ class Engine:
         # 队列只留一块：抖动的吸收交给设备缓冲（那里已经是两块），
         # 队列再堆两块等于白加 2×块长 的延迟。
         q = queue.Queue(maxsize=1)
+
+        # 程序增强（单程序额外提升音量）：进程级回环采集 + 主混音静音去重。
+        # 只在支持的 Windows（build>=20348）上启用；任何异常都退化为不增强，
+        # 绝不出现「原声被静音却没声音」。
+        boost = None
+        try:
+            if procloop.available():
+                boost = procloop.BoostManager(self.config, SR, CHANNELS)
+                if not boost.start():
+                    boost = None
+        except Exception:
+            boost = None
 
         # Windows 音量滑块（CABLE Input 的端点音量）对回环采集不起作用，
         # 必须在引擎里主动读出来当输出增益用，用户才能用系统音量控大小。
@@ -917,6 +956,14 @@ class Engine:
                         if not np.all(np.isfinite(x)):
                             x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
+                        # 程序增强：被提升的程序已从主混音静音，把它经进程级回环
+                        # 采到的副本按比例加回来。加在 DSP 之前：EQ / 响度测量
+                        # 照常覆盖它，静音快路径也能判到「其实有声音」。
+                        if boost is not None:
+                            extra = boost.take(blk)
+                            if extra is not None:
+                                x = x + extra
+
                         # 数字静音（一块全是 0）才是快路径的目标；-0.000001 这种
                         # 底噪块不算，老老实实走完整链路，绝不会漏掉真实声音
                         silent_block = not x.any()
@@ -934,8 +981,8 @@ class Engine:
                             limiter.reset()
                             # 静音期间用户可能改过 EQ：先用最新配置刷新目标，
                             # reset 才会落在「他想要的音色」上，而不是静音前的旧值
-                            eq.set_targets(cfg.get("eq_gains"), cfg.get("eq_enabled", False),
-                                           cfg.get("passthrough", False))
+                            _eg, _ee = self._eq_targets(cfg)
+                            eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
                             eq.reset()
                             # guard 也必须 reset：它记着静音前那一块的尾部电平，
                             # 恢复的第一块会被判成「不连续」，于是从那个早已不存在的
@@ -952,9 +999,8 @@ class Engine:
                                 meter.reset()
                                 # 清掉前瞻缓冲里的旧音频，别在恢复时吐出一段 2ms 的残响
                                 limiter.reset()
-                                eq.set_targets(cfg.get("eq_gains"),
-                                               cfg.get("eq_enabled", False),
-                                               cfg.get("passthrough", False))
+                                _eg, _ee = self._eq_targets(cfg)
+                                eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
                                 eq.reset()
                                 guard.reset()
                                 state["warm"] = 0.0
@@ -972,7 +1018,9 @@ class Engine:
                                               buffered=q.qsize(),
                                               out_tp_db=None, out_gr_db=0.0,
                                               out_starves=pl.starves,
-                                              out_pad_ms=round(pl.min_pad_ms, 1))
+                                              out_pad_ms=round(pl.min_pad_ms, 1),
+                                              boosting=(boost.names()
+                                                        if boost is not None else []))
                             continue
 
                         x = np.clip(x, -4.0, 4.0)
@@ -980,8 +1028,9 @@ class Engine:
 
                         # 频率均衡：在测响度之前改音色。目标值变了（拖滑块/开关）
                         # 会先做 80ms 平滑再换系数，所以这里每块调一次是安全的。
-                        eq.set_targets(cfg.get("eq_gains"), cfg.get("eq_enabled", False),
-                                       cfg.get("passthrough", False))
+                        # 前台程序绑定了音效时，这里自动换成它的预设。
+                        _eg, _ee = self._eq_targets(cfg)
+                        eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
                         x = eq.process(x)
 
                         # 测量在增益之前：闭环天然稳定
@@ -1093,7 +1142,9 @@ class Engine:
                                           out_gr_db=round(limiter.last_gr_db, 1),
                                           underrun=state["underrun"], buffered=q.qsize(),
                                           out_starves=pl.starves,
-                                          out_pad_ms=round(pl.min_pad_ms, 1))
+                                          out_pad_ms=round(pl.min_pad_ms, 1),
+                                          boosting=(boost.names()
+                                                    if boost is not None else []))
             except Exception:
                 self._thread_error = traceback.format_exc()
                 self._last_trace = self._thread_error
@@ -1104,19 +1155,27 @@ class Engine:
         t2 = threading.Thread(target=playback, name="Play", daemon=True)
         t1.start()
         t2.start()
-        while self._run and not ev.is_set():
-            if not (t1.is_alive() and t2.is_alive()):
-                break
-            # 运行途中被远程桌面挤掉（或用户打开/关闭「接管远程桌面」）：
-            # 立刻收工回到暂停态，别继续占着 CABLE 和默认输出
-            if self._rdp_blocked():
-                ev.set()
-                break
-            time.sleep(0.25)
-        ev.set()
-        t1.join(timeout=1.5)
-        t2.join(timeout=1.5)
-        restore_timer_resolution()
+        try:
+            while self._run and not ev.is_set():
+                if not (t1.is_alive() and t2.is_alive()):
+                    break
+                # 运行途中被远程桌面挤掉（或用户打开/关闭「接管远程桌面」）：
+                # 立刻收工回到暂停态，别继续占着 CABLE 和默认输出
+                if self._rdp_blocked():
+                    ev.set()
+                    break
+                time.sleep(0.25)
+        finally:
+            ev.set()
+            t1.join(timeout=1.5)
+            t2.join(timeout=1.5)
+            # 停进程回环采集并把被静音的会话还回去（必须在会话退出前做）
+            if boost is not None:
+                try:
+                    boost.stop()
+                except Exception:
+                    pass
+            restore_timer_resolution()
         self._q = None
         # 工作线程挂了必须把现场抛出去：否则界面永远显示 running=True、
         # 响度永远是初值，而日志里什么都没有（这次排查就是被这个坑的）

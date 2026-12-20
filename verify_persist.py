@@ -458,6 +458,42 @@ check("畸形状态：muted 兜底空列表", _mu.muted == [])
 check("畸形状态：foreground 兜底空串", _mu.foreground == "")
 check("畸形状态：guard 兜底空字典", _gd._s == {})
 
+print("== 24) 程序增强配置（v1.10.16）：默认 / 归一化 / 中文备注 ==")
+import config as CFG  # noqa: E402
+check("默认无畏契约 150%",
+      CFG.DEFAULTS["program_boost_map"].get("valorant-win64-shipping.exe") == 150)
+check("默认无畏契约 枪战音效",
+      CFG.DEFAULTS["program_effect_map"].get("valorant-win64-shipping.exe") == "枪战音效")
+check("默认备注有中文（原神）",
+      CFG.DEFAULTS["mute_note_map"].get("yuanshen.exe") == "原神")
+check("三个未知进程名留空",
+      not any(k in CFG.DEFAULTS["mute_note_map"]
+              for k in ("dragon.exe", "dragonsoul.exe", "lss.exe")))
+bad_bm = CFG._norm_boost_map({"A.exe": 200, "b.exe": "120", "c.exe": 99,
+                               "d.exe": "xx", "e.exe": None, "f.exe": True})
+check("提升音量夹到 100..150",
+      bad_bm.get("a.exe") == 150 and bad_bm.get("b.exe") == 120
+      and bad_bm.get("c.exe") == 100, bad_bm)
+check("坏数值丢弃", "d.exe" not in bad_bm and "e.exe" not in bad_bm
+      and "f.exe" not in bad_bm, bad_bm)
+fm6 = CFG._norm_effect_map({"A.exe": "枪战音效", "b.exe": "不存在",
+                             "c.exe": 3, "d.exe": "自定义"})
+check("音效只认预设表名字", fm6 == {"a.exe": "枪战音效"}, fm6)
+p6 = os.path.join(tempfile.mkdtemp(prefix="ab_boostcfg_"), "config.json")
+with open(p6, "w", encoding="utf-8") as _f:
+    json.dump({"program_boost_map": {"X.exe": 999, "y.exe": "abc"},
+               "program_effect_map": {"X.exe": "枪战音效", "z.exe": "乱写"},
+               "mute_note_map": "not-a-dict"}, _f)
+c6 = Config(p6)
+check("读盘后越界夹回 150",
+      (c6.get("program_boost_map") or {}).get("x.exe") == 150,
+      c6.get("program_boost_map"))
+check("坏值被丢掉", "y.exe" not in (c6.get("program_boost_map") or {}))
+check("乱写的音效被丢掉",
+      (c6.get("program_effect_map") or {}) == {"x.exe": "枪战音效"},
+      c6.get("program_effect_map"))
+check("mute_note_map 类型坏保留默认", isinstance(c6.get("mute_note_map"), dict))
+
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")
 sys.exit(1 if FAIL else 0)

@@ -1,6 +1,6 @@
 # 音频均衡器 · 项目组成
 
-一个常驻托盘的 Windows 音频工具：**响度均衡 + 十段频率均衡 + 自动静音**，一个程序、一个托盘、一个界面。
+一个常驻托盘的 Windows 音频工具：**响度均衡 + 十段频率均衡 + 自动静音 + 程序增强**，一个程序、一个托盘、一个界面。
 源码仓库：[DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
 
 > 面向普通用户的功能说明见 `README.md`；本文档面向开发者，讲清项目由哪些部分组成、
@@ -111,7 +111,8 @@ WASAPI 补静音就是那声轻微「刺啦」。
 | 文件 | 职责 |
 |---|---|
 | `main.py` | 核心进程入口：单实例、托盘、控制线程、看门狗、按需拉起 UI |
-| `muter.py` | 自动静音：按名单与两条规则（挂机静音 / 前台压制其它）管理会话音量，退出时恢复原值 |
+| `muter.py` | 自动静音：按名单与规则（挂机静音）管理会话音量，退出时恢复原值；每轮先更新 `foreground`（程序增强的前台音效依赖它） |
+| `procloop.py` | 程序增强（v1.10.16）：Application Loopback 按进程树采集单个程序 + 静音原会话去重 + `BoostManager` 按倍率混回主链；会话静音/还原、按名找 pid |
 | `device_guard.py` | 默认输出守护：用户改默认输出后自动接管为输出设备并把默认改回 CABLE；远程桌面场景下按设置交还默认输出、不再接管 |
 | `session.py` | 会话判定：本进程是否在 RDP 会话里、控制台会话是否已被远程桌面挤掉（`SM_REMOTESESSION` + `WTSQuerySessionInformation`），供引擎/守护/静音统一使用 |
 | `autostart.py` | 开机自启：读写 `HKCU\...\Run`，以 `--minimized` 启动核心 |
@@ -125,7 +126,7 @@ WASAPI 补静音就是那声轻微「刺啦」。
 音量均衡预设（`LOUD_PRESETS`，一次写入目标/范围/上下限/快慢）+ 悬停说明气泡 |
 | `ui_kit.py` | 自绘控件：圆角卡片、开关、滑块、按钮、列表——PIL 超采样抗锯齿贴到 Canvas；
 `Painter.help()` 注册「!」热点，`text_width()` 用于「标签 + 图标」排版 |
-| `ui_qt/` | **默认界面（Qt）**：`qt_theme`（三套皮肤 + QSS）、`qt_widgets`（卡片/设置行/开关/分段/步进器/下拉/导航/Toast）、`qt_backdrop`（壁纸模糊）、`qt_extra`（浮点步进器 / 实时响度表 / EQ 推子与曲线）、`qt_pages`（五页）、`qt_win`（主窗口） |
+| `ui_qt/` | **默认界面（Qt）**：`qt_theme`（三套皮肤 + QSS）、`qt_widgets`（卡片/设置行/开关/分段/步进器/下拉/导航/Toast）、`qt_backdrop`（壁纸模糊）、`qt_extra`（浮点步进器 / 实时响度表 / EQ 推子与曲线）、`qt_pages`（六页，含 `ProgramPage` / `EnhRow`）、`qt_win`（主窗口） |
 | `presets.py` | 两套界面共享的纯数据：版本号、音量均衡预设、EQ 预设、频段标签。改预设只改这里 |
 | `theme.py` | 主题：亚克力底（抓桌面→高斯模糊→铺底色）、跟随系统深/浅色、DWM 标题栏着色、DPI 感知 |
 
@@ -142,11 +143,11 @@ WASAPI 补静音就是那声轻微「刺啦」。
 
 ---
 
-## 5. 界面五页（Qt，v1.10.0 起）
+## 5. 界面六页（Qt，v1.10.0 起，v1.10.16 增「程序增强」）
 
 **默认界面是 Qt**（`ui_main._run_qt`），组件库与「自动化更新器」同源。窗口结构：
 `FramelessWindowHint` + `WA_TranslucentBackground`，226px 侧栏（品牌块 + `NavButton` +
-运行状态 + 主题快捷切换）、46px 标题行（页面名 + 三个 `WinBtn`）、`QStackedWidget` 五页。
+运行状态 + 主题快捷切换）、46px 标题行（页面名 + 三个 `WinBtn`）、`QStackedWidget` 六页。
 拖动 / 双击最大化 / 贴边 / 缩放全部交给 Qt 的原生窗口行为。
 
 页面基类 `Page` 提供三件事：`sync(st)`（250ms 状态刷新）、`sync_from_config()`
@@ -162,11 +163,15 @@ Tk 版仍在（`TK_UI=1` 可回退，Qt 启动异常时也会自动降级）。T
 
 1. **响度均衡**：处理方式（自动电平 / 仅限制）、目标响度与范围、最大提升/衰减、限幅上限、
    处理前降低、直通、启用开关；顶部实时响度表。
-2. **频率均衡**：十段推子 + 曲线 + 四档预设。
-3. **自动静音**：启用开关、两条独立规则、音量与渐变时长、进程名单。
-4. **音频设备**：监听输入 / 输出设备下拉、缓冲滑块、自动接管开关、
+2. **频率均衡**：十段推子 + 曲线 + 五档预设（含 v1.10.16 的「枪战音效」）。
+3. **自动静音**：启用开关、规则、音量与渐变时长、进程名单（左列运行中程序 + 右列名单表）。
+4. **程序增强**（v1.10.16）：程序表（进程名 / 说明 / 提升% / 音效 / 移除），添加输入框 +
+   删除选中 + 恢复默认；选中后详情面板用 `FloatStepper` 调提升（100~150，步长 5）、
+   `ThemedCombo` 选音效（无 / 枪战音效 / 人声 / 低音增强 / 高频柔化）。状态来自
+   `status.boosting`，显示「正在增强：…」。
+5. **音频设备**：监听输入 / 输出设备下拉、缓冲滑块、自动接管开关、
    Windows 音量曲线（正常音量位置 / 最大增益）。
-5. **关于**：程序简介、配置文件位置、**开机自启开关**、延迟说明、外观三选一。
+6. **关于**：程序简介、配置文件位置、**开机自启开关**、延迟说明、外观三选一。
 
 卡片：`ui_kit.Painter.card()` 默认 14px 圆角、1px `line` 描边、偏移 3px 的柔边阴影
 （Tk 没有模糊，阴影是「背景色往黑里压一点」的同尺寸圆角图，深色 0.36 / 浅色 0.06）。
@@ -324,7 +329,8 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 ## 9. 已知边界
 
 - 独占模式或 ASIO 输出的程序绕过系统混音器，管不到。
-- 所有程序统一处理，不做逐程序独立归一化。
+- 默认全部程序统一处理；v1.10.16 起可按程序单独提升（100~150%，进程级回环）与前台自动换音效，见文末补记。
+- 进程级回环需 Windows 10 build ≥ 20348（实际 Win11 / Server 2022）；不支持时「程序增强」自动降级不生效。
 - 托盘图标若显示为 pystray 默认羽毛，是 Windows 按旧 ID 缓存的结果——换 ID 后一般自动刷新，
   顽固时重启资源管理器或注销一次即可。
 
@@ -797,3 +803,72 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
   `ipc.read_status()` 只保证顶层是 dict，不保证字段类型。
 - 原则：任何常驻 daemon 线程若没有外层异常隔离，其内部每个可能抛异常的类型转换
   都必须源头兜底；不能依赖「状态文件一般是好的」。
+
+## v1.10.16 补记：程序增强（进程级回环单程序放大 + 前台自动音效）
+
+### 需求与方案选择
+- 用户要「单独程序额外提升音量（100→150，默认无畏契约）」「单独设置音效（默认无畏契约=枪战音效，
+  提高脚步声但不刺耳）」。会话音量上限 100% 且「播放音量不能超过 100%」，所以放大必须走
+  **进程级采集**：用 Windows Application Loopback 只采目标进程树，放大后混回主链路，同时把
+  目标程序的会话静音避免重复出声。
+
+### `procloop.py`（新建）
+- `available()`：`sys.getwindowsversion().build >= 20348`（Win10 2004+ / Win11）。
+- 激活：`mmdevapi.ActivateAudioInterfaceAsync("VAD\\Process_Loopback", IID_IAudioClient,
+  PROPVARIANT{VT_BLOB → AUDIOCLIENT_ACTIVATION_PARAMS{ActivationType=1, TargetProcessId,
+  ProcessLoopbackMode=0(INCLUDE_TARGET_PROCESS_TREE)}}, handler, &op)`。结构按头文件对齐
+  （`_ActParams` 12 字节、`_PropVariant` 的 blob 在偏移 8），回调用 ctypes WINFUNCTYPE。
+- `ProcessLoopback(pid, samplerate, channels)`：`Initialize(share=0, flags=0x20000|0x40000|0x80000000|0x08000000,
+  hnsBufferDuration=2s, 0, WAVEFORMATEX{PCM 16bit})` → `SetEventHandle(hEvent)` → `GetService(IAudioCaptureClient)`
+  → `Start()`；线程循环 `WaitForSingleObject(hev,40)` + `GetNextPacketSize/GetBuffer/ReleaseBuffer`，
+  `AUDCLNT_BUFFERFLAGS_SILENT(0x2)` 跳过，int16 → float32/32768，入 `deque`（最长 1.5s）；`read(frames)` 取块不足补零。
+- **坑**：
+  - `ActivateAudioInterfaceAsync` 必须在已 `CoInitializeEx` 的线程（否则 `CO_E_NOTINITIALIZED`）。
+  - ctypes 回调必须 `return 0`（返回 None 会 TypeError）。
+  - **pycaw/comtypes 必须在模块顶层 import**：comtypes 首次导入时自己 `CoInitializeEx(STA)`，
+    线程里再设 MTA 就 `RPC_E_CHANGED_MODE`；与 engine 的既有约定一致。
+  - 异步激活的参数/回调对象放 `_ACT_KEEP` 保活到回调完成，否则被 GC。
+- 会话静音：`mute_sessions(pids) -> {pid: 原静音值}`（只静音原来没静音的）、`restore_sessions(saved)`
+  （只还原原来不是静音的）。**实测语义**：进程回环采集**受**会话音量线性影响（0.5→半幅），
+  **不受** `SetMute` 影响（静音后仍采到原幅），所以「静音原会话 + 回环采集」互不干扰。
+- 查找：`find_pids(name)` 精确匹配 exe 名不区分大小写；`tree_pids(root)` = 自身 + 递归子进程。
+- `BoostManager(config, samplerate, channels)`：独立线程 `POLL=0.4s` `_sync()`：
+  - `_desired()`：`program_boost_map` 中 `>100` 的条目 → `{pid: (名小写, min(150,pct)/100)}`，跳过自身 pid。
+  - `_add`：先 `ProcessLoopback.start(2s)`，**就绪后**才 `mute_sessions(tree)`（失败只记 `error` 绝不静音）；
+    若 stop 期间起好了立刻停掉并还原。
+  - `_drop`：停采集、只还原「不在其它目标树里」的静音；`_ensure_muted()` 每轮补静音并更新子进程树。
+  - `take(frames)`：各目标 `read(frames) * scale` 求和，无增强或全零返回 None（音频线程不碰 COM）。
+  - `stop()` / `_teardown()` 兜底停采集、还原所有静音。
+
+### 引擎 / 主程序 / 静音
+- `engine.py`：`__init__` 增 `_fg_getter`、`status["boosting"]`；`set_foreground_getter(fn)`；
+  `boost` 在 `available()` 时创建并 `start()`（异常降级为 None）；`playback()` 在
+  `np.isfinite` 检查后 `extra = boost.take(blk); x = x + extra`（在 EQ 之前，EQ/响度/限幅都覆盖增强内容）；
+  两处 `_publish` 带 `boosting=boost.names()`；线程收尾 `finally: boost.stop()`。
+- **前台自动音效**：`Engine._eq_targets(cfg)`——`program_effect_map[foreground]` 命中
+  `presets.EQ_PRESET_MAP`（预设真存在且 spec 非 None）就返回 `(spec, True)`（即使总开关关着也临时开），
+  否则返回 `(cfg.eq_gains, cfg.eq_enabled)`；`_session()` 里四处 `eq.set_targets` 全部改走它。
+  `main.py`：`engine.set_foreground_getter(lambda: muter.foreground)`。
+- `muter.tick()`：`self.foreground, self._fg_pid = foreground_info()` 提前到 `mute_enabled` 提前返回之前，
+  保证关掉自动静音时前台程序仍然更新（音效依赖）。
+- `presets.py`：新增 EQ 预设「枪战音效」`[0,0,0,1,2,3,4,1,-1,-2]`（抬 250Hz~2kHz 脚步/换弹，
+  8~16kHz 轻压）与 `EQ_PRESET_MAP`（名→增益表，不含自定义）。
+
+### 配置（`config.py`）
+- 默认：`program_boost_map={"valorant-win64-shipping.exe": 150}`、
+  `program_effect_map={"valorant-win64-shipping.exe": "枪战音效"}`；`mute_note_map` 现有程序补中文备注
+  （查不到确切中文名的 `dragon.exe` / `dragonsoul.exe` / `lss.exe` 留空）。
+- 归一化（`Config.load()` 按 key 调用）：`_norm_boost_map` 整数 100..150、键小写、丢 bool/坏值；
+  `_norm_effect_map` 值必须是 `EQ_PRESETS` 里存在且 spec 非 None 的预设名；非 dict 回默认。
+
+### Qt 界面
+- `ui_qt/qt_pages.py`：`EnhRow(QWidget)`（列：名称 / 说明 / 提升% / 音效 / 移除按钮；可选中、
+  `set_boost/set_fx/set_selected`）与 `ProgramPage(Page)`：列标题 + 滚动列表 + 添加输入框
+  （粘贴路径只取 basename）+ 「添加 / 删除选中 / 恢复默认」+ 选中详情（`FloatStepper` 100–150 步长 5、
+  `ThemedCombo` 无/EFFECT_CHOICES）。改动直接 `cfg.set(..., force=True)` 写盘；`sync(st)` 用
+  `st["boosting"]` 显示「正在增强：…」；名称按 `DEFAULTS["mute_games"]` 原大小写/备注显示。
+- `ui_qt/qt_win.py`：`NAV` 增 `("program","rocket","程序增强")`（mute 后、device 前），`pages` 6 页。
+- `verify_qt_ui.py` 断言改 6 导航/6 页并增程序增强页整段（默认值、选行改值、换音效、选无、添加路径、
+  移除、boosting 显示、恢复默认）；`verify_persist.py` 增第 24 段（默认/归一化/中文备注/读盘夹值）；
+  新建 `verify_program_boost.py`（预设/前台切 EQ/muter 前景更新/回环读写/BoostManager `_desired`/take）。
+- 回归全绿：`verify_program_boost` 20/20、`verify_qt_ui` 83/83、`verify_persist` 101/101，其余既有脚本不变通过。
