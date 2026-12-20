@@ -893,3 +893,23 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - **自身进程**：`_desired()` 跳过 `os.getpid()` 与 `os.getppid()`（PyInstaller bootloader 父进程）。
 - 验证：`verify_program_boost` 32/32、`verify_persist` 104/104、`verify_qt_ui` 83/83，
   `verify_rdp` / `verify_device_switch` / `verify_engine` 全通过。
+
+## v1.10.18 补记：第二轮六轮核查（并发/状态/容错/输入/性能/回归）
+
+- **配置写盘竞态**：`Config.save()` 快照 `data/keys/base/forced/ver` 后释放锁，
+  写盘期间别的线程 `set()`（version 变了）时，原冲突处理会把内存改回磁盘快照值
+  并 `discard` 脏标记 → 用户当面的改动被静默吞掉。修复：冲突处理与清空脏标记
+  都放进 `if self._version == ver:`，版本变了就不动内存，下一轮 save 会把新改动写出。
+  复现方式：hook `os.replace` 在写盘瞬间 `set(..., force=True)`。
+- **boosting 状态生命周期**：`Engine._publish()` 在 `running=False` 且调用方未显式
+  传 `boosting` 时自动置 `[]`。所有暂停/异常/停止路径统一覆盖，避免界面残留
+  "正在增强"假象；显式传入的值不被覆盖，`running=True` 不改。
+- **`_muted` 并发访问**：`BoostManager.stop()`/`_teardown()` 原先无锁读
+  `self._muted`（join 超时后 `_run` 线程可能仍在 `_add`/`_ensure_muted` 里改它）。
+  修复：持锁 `owed = dict(self._muted); self._muted.clear()`，拷贝出去再
+  `restore_sessions(owed)`；清空崩溃恢复文件直接 `_save_mute_state(config, {})`。
+- **步进器极端输入**：`qt_widgets.NumberStepper._parse` 与 `qt_extra.FloatStepper._parse`
+  补 `math.isfinite` 检查 + 捕获 `OverflowError`：输入 `inf`/`-inf`/`nan`/`1e999`
+  一律返回当前值（Qt 槽吞异常时表现为"输入无反应"）。两文件顶部补 `import math`。
+- 验证：`verify_persist` 106/106、`verify_qt_ui` 95/95、`verify_program_boost` 35/35；
+  第五轮资源核查（反复启停 30 次线程数 1→1、ACT_KEEP=0）无泄漏。

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import (QEasingCurve, QEvent, QEventLoop, QPoint, QPointF,
                             QPropertyAnimation, QRectF, QSize, Qt, QTimer, Property, Signal, QObject)
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath,
@@ -1679,8 +1681,13 @@ class NumberStepper(QWidget):
     def _parse(self, txt: str) -> int:
         """把输入框里的字符串变成内部整数；无法解析时返回当前值。"""
         try:
-            return int(float(txt))
-        except ValueError:
+            v = float(txt)
+            # inf 会让 int() 抛 OverflowError（不在 ValueError 里），nan 也是坏值；
+            # 两者都拒绝，否则 Qt 槽里吞异常后表现为"输入完全没反应"。
+            if not math.isfinite(v):
+                return self._value
+            return int(v)
+        except (ValueError, OverflowError):
             return self._value
 
     # ---------- 几何 ----------

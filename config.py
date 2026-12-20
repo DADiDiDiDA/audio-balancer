@@ -518,15 +518,19 @@ class Config:
                 os.replace(tmp, self.path)
                 tmp = None
                 with self._lock:
-                    # 冲突键：内存也改成磁盘上的值，否则下一次轮询又把它写回去，
-                    # 用户就会看到设备「自己跳回来」。
-                    for k in conflicts:
-                        if self._dirty_base.get(k, _MISSING) == base.get(k, _MISSING):
-                            if k in data and self._data.get(k) != data[k]:
-                                self._data[k] = data[k]
-                            self._dirty_keys.discard(k)
-                            self._dirty_base.pop(k, None)
+                    # 写盘期间别的线程又 set() 过（版本变了）：内存里是更新的
+                    # 用户意图，绝不能用刚写出去的磁盘快照覆盖它，否则这次改动
+                    # 就被静默吞掉（界面选的设备/参数「自己跳回去」且再也不生效）。
+                    # 磁盘文件仍是这次写出的快照，下一轮 save 会把新改动写出去。
                     if self._version == ver:
+                        # 冲突键：内存也改成磁盘上的值，否则下一次轮询又把它写回去，
+                        # 用户就会看到设备「自己跳回来」。
+                        for k in conflicts:
+                            if self._dirty_base.get(k, _MISSING) == base.get(k, _MISSING):
+                                if k in data and self._data.get(k) != data[k]:
+                                    self._data[k] = data[k]
+                                self._dirty_keys.discard(k)
+                                self._dirty_base.pop(k, None)
                         self._dirty_keys.clear()
                         self._dirty_base.clear()
                         self._forced.clear()

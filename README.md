@@ -9,7 +9,7 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · NumPy · soundcard · pycaw / comtypes · PySide6（界面）· PyInstaller |
-| 当前版本 | **v1.10.17** |
+| 当前版本 | **v1.10.18** |
 | 仓库 | 见 src 目录的 git 仓库 |
 | 外部依赖 | [VB-CABLE](https://vb-audio.com/Cable/) 虚拟声卡 |
 

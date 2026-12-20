@@ -507,6 +507,31 @@ check("用户显式清空也算已有（不被默认值盖回）", notes7.get("s
 check("新增中文备注补进老配置", notes7.get("bh3.exe") == "崩坏3"
       and notes7.get("zenlesszonezero.exe") == "绝区零", notes7)
 
+# 竞态：save() 写盘期间本进程又 set()（界面选设备/参数），内存里是更新的
+# 用户意图，不能被这次写出的磁盘快照覆盖回去，否则改动被静默吞掉。
+import config as _CFG
+p8 = os.path.join(tempfile.mkdtemp(prefix="ab_saverace_"), "config.json")
+with open(p8, "w", encoding="utf-8") as _f:
+    json.dump({"output_device": "A"}, _f)
+c8 = Config(p8)
+with open(p8, "w", encoding="utf-8") as _f:   # 模拟别的进程改成 B
+    json.dump({"output_device": "B"}, _f)
+c8.set("output_device", "A")
+_orig_replace = _CFG.os.replace
+def _hook_replace(a, b):
+    c8.set("output_device", "C", force=True)   # 写盘瞬间用户又改了
+    return _orig_replace(a, b)
+_CFG.os.replace = _hook_replace
+try:
+    c8.save()
+finally:
+    _CFG.os.replace = _orig_replace
+check("save 写盘期间的新改动不被磁盘快照覆盖", c8.get("output_device") == "C",
+      c8.get("output_device"))
+c8.save()
+_disk8 = json.load(open(p8, encoding="utf-8"))
+check("竞态新改动下一轮正确落盘", _disk8.get("output_device") == "C", _disk8)
+
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")
 sys.exit(1 if FAIL else 0)

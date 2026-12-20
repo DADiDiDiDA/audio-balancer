@@ -677,13 +677,18 @@ class BoostManager:
                 ent["pl"].stop(1.0)
             except Exception:
                 pass
+        # 与 _run 线程共用 _muted，先拷贝出去再还原/清空，避免 join 超时后
+        # 后台线程还在改它时读到半更新状态（RuntimeError: dict changed size）。
+        with self._lock:
+            owed = dict(self._muted)
+            self._muted.clear()
         try:
-            restore_sessions(self._muted)
+            restore_sessions(owed)
         except Exception:
             pass
-        self._muted.clear()
+        # 正常退出：清掉崩溃恢复用的记录（此时内存已清空，写空即删文件）
         try:
-            self._persist()          # 正常退出：清掉崩溃恢复用的记录
+            _save_mute_state(self.config, {})
         except Exception:
             pass
 
@@ -846,9 +851,13 @@ class BoostManager:
                 pass
         with self._lock:
             self._caps.clear()
-        restore_sessions(self._muted)
-        self._muted.clear()
+            owed = dict(self._muted)
+            self._muted.clear()
         try:
-            self._persist()
+            restore_sessions(owed)
+        except Exception:
+            pass
+        try:
+            _save_mute_state(self.config, {})
         except Exception:
             pass

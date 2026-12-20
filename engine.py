@@ -615,6 +615,11 @@ class Engine:
         self._wake.set()
 
     def _publish(self, **kw):
+        # 链路停了/暂停/异常时，"正在增强"必须一起清零：boost 线程在会话
+        # 收尾时已经 stop 并把会话静音还回去了，若还留着上一次的名字，
+        # 界面会一直显示"正在增强：XXX"误导用户（实际那一刻根本没有增强）。
+        if kw.get("running") is False and "boosting" not in kw:
+            kw["boosting"] = []
         self.status.update(kw)
         if self.on_status:
             try:

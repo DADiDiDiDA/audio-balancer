@@ -194,6 +194,18 @@ with mock.patch.object(procloop, "find_pids",
     check("自身与 bootloader 父进程被跳过",
           procloop.BoostManager(c8)._desired() == {999: (_self.lower(), 1.5)})
 
+# 链路停止/暂停/异常后 boosting 状态必须清空（boost 线程已 stop，界面不能还显示"正在增强"）
+_e = Engine.__new__(Engine)
+_e.status = {"running": True, "boosting": ["valorant.exe"]}
+_e.on_status = None
+_e._publish(running=False)
+check("running=False 时清空 boosting", _e.status["boosting"] == [], _e.status)
+_e.status["boosting"] = ["a.exe"]
+_e._publish(running=False, boosting=["b.exe"])
+check("显式 boosting 不被覆盖", _e.status["boosting"] == ["b.exe"], _e.status)
+_e._publish(running=True)
+check("running=True 不改 boosting", _e.status["boosting"] == ["b.exe"], _e.status)
+
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

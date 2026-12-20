@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
@@ -79,8 +81,13 @@ class FloatStepper(NumberStepper):
 
     def _parse(self, txt: str) -> int:
         try:
-            return int(round(float(txt) * self._scale))
-        except (TypeError, ValueError):
+            v = float(txt)
+            # inf/nan 是坏输入：inf 会让 int(round(...)) 抛 OverflowError，
+            # 不拦住的话 Qt 吞异常后表现为"输入没反应"。
+            if not math.isfinite(v):
+                return self._value
+            return int(round(v * self._scale))
+        except (TypeError, ValueError, OverflowError):
             return self._value
 
 

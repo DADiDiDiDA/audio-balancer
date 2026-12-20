@@ -413,6 +413,18 @@ def main():
         app.processEvents()
     check("还原后图标切回方框", win.btn_max.kind == "max", win.btn_max.kind)
 
+    print("\n== 4.6) 步进器极端输入（inf/nan 不能让输入无反应或崩溃） ==")
+    from ui_qt.qt_widgets import NumberStepper
+    from ui_qt.qt_extra import FloatStepper
+    ns = NumberStepper(5, 0, 100)
+    for bad in ("inf", "-inf", "nan", "Infinity", "1e999", "abc"):
+        check(f"NumberStepper 拒绝 {bad}", ns._parse(bad) == 5, ns._parse(bad))
+    check("NumberStepper 正常值可解析", ns._parse("12") == 12)
+    fs = FloatStepper(5.0, 0.0, 100.0, scale=10)
+    for bad in ("inf", "-inf", "nan", "1e999"):
+        check(f"FloatStepper 拒绝 {bad}", fs._parse(bad) == 50, fs._parse(bad))
+    check("FloatStepper 正常值可解析", fs._parse("12.5") == 125)
+
     print()
     print(f"TOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")
     return 0 if FAIL == 0 else 1
