@@ -9,7 +9,7 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · NumPy · soundcard · pycaw / comtypes · PySide6（界面）· PyInstaller |
-| 当前版本 | **v1.10.20** |
+| 当前版本 | **v1.10.21** |
 | 仓库 | 见 src 目录的 git 仓库 |
 | 外部依赖 | [VB-CABLE](https://vb-audio.com/Cable/) 虚拟声卡 |
 
@@ -157,7 +157,7 @@
 | `boost_mute_state.json` | 程序增强的会话静音记录（崩溃/强杀后下次启动自动还原，正常退出会删除） |
 | `procdesc_cache.json` | 进程名 → 程序说明的缓存 |
 | `.audiobalancer_status.json` | 核心写给界面的运行状态（瞬态，可删） |
-| `音频均衡器.log` | 运行日志（超过 1MB 轮转为 `.log.1`） |
+| `音频均衡器.log` | 运行日志（超过 1MB 轮转为 `.log.1`；旧轮转与 `ui_qt_error.log` 等超过 7 天自动清理，当前日志永不删） |
 
 - 配置默认与 exe 同目录（便携）；**目录不可写时自动回落 `%APPDATA%\AudioBalancer`**（v1.10.6），不再出现「调好的参数重启就丢」。
 - 配置写入加跨进程锁 + 原子替换；没有改动就不写盘，有改动只合并自己改过的键——两个进程不会互相覆盖。

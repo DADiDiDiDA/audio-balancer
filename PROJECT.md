@@ -957,3 +957,19 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 回归：`verify_persist` 139/139（新增 NaN/Infinity 清理 12 项）、
   `verify_qt_ui` 105/105（新增 guard 默认输出 4 项）、`verify_program_boost` 45/45、
   `verify_eq` 51/51，其余 12 套全绿。
+
+## v1.10.21 补记：日志/缓存保留 7 天清理
+
+- **`cleanup_runtime(keep_days=7)`**（main.py，`log()` 之后）：核心进程
+  启动时立即清一遍，主循环里每 24 小时再清一次（`last_cleanup` 时间戳判断，
+  常驻程序不能只靠启动那一次，也不能每次循环扫盘）。
+- **删什么**：`音频均衡器.log.1/.2/.3` 旧轮转（当前 `音频均衡器.log` 永不删，
+  保留排查线索）、`ui_qt_error.log`（Qt 界面启动失败日志，无轮转靠时间清）、
+  `config_dir()` 与 `app_dir()` 两个目录里的 `.lock` 陈旧锁文件。
+- **双目录为什么都要扫**：`ui_qt_error.log` 写在 `__file__` 所在目录
+  （`app_dir()`），不是 `config_dir()`——只扫配置目录永远删不到它。
+- **`.lock` 删除的安全性**：`_file_lock` 每次 `open(path, "a+b")` 不存在会自动
+  重建，删除锁文件没有功能影响；只删超过 7 天没动的（正常使用会常驻但 mtime
+  不随加锁刷新，所以按创建时间判定）。
+- 细节：`_LOG_KEEP_DAYS = 7` 常量；`LOG_PATH.split(os.sep)[-1]` 取日志名
+  （不硬编码路径）；清理函数返回删除文件数（测试用）。

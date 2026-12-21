@@ -27,6 +27,7 @@ from presets import VERSION
 # exe 旁边写不进去，日志会静默丢失 —— 出问题时恰恰最需要它。
 LOG_PATH = os.path.join(config_dir(), "音频均衡器.log")
 LOG_MAX = 1024 * 1024      # 超过 1MB 就轮转成 .log.1（常驻几天能涨到几 MB）
+_LOG_KEEP_DAYS = 7          # 日志/残留文件统一保留 7 天
 
 
 def log(msg):
@@ -40,6 +41,40 @@ def log(msg):
             f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except Exception:
         pass
+
+
+def cleanup_runtime(keep_days: int = _LOG_KEEP_DAYS) -> int:
+    """清理配置目录与程序目录里超过保留期的日志/残留文件，返回清理的文件数。
+
+    覆盖：音频均衡器.log* 轮转（1MB 轮转只滚一份 .1，旧的 .1 过了 7 天再没
+    轮转就删）、ui_qt_error.log（Qt 界面启动失败日志，无轮转——靠时间清；
+    注意它写在 app_dir() 不是 config_dir()）、两个目录里的 .lock
+    （上次异常退出留下的常驻锁文件）。
+    只删「超过 keep_days 天没再写过」的文件，正在用的当前日志不受影响。
+    """
+    removed = 0
+    now = time.time()
+    log_name = LOG_PATH.split(os.sep)[-1]
+    for base in (config_dir(), app_dir()):
+        # 同一份日志不会同时存在于两个目录，重复清扫无害；带 base 判断避免
+        # 两个目录都扫出同一轮转文件时报目录遍历噪音。
+        for n in (log_name + ".1", log_name + ".2", log_name + ".3",
+                  "ui_qt_error.log"):
+            p = os.path.join(base, n)
+            try:
+                if os.path.isfile(p) and (now - os.path.getmtime(p)) > keep_days * 86400:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+        try:
+            for f in os.listdir(base):
+                if f.endswith(".lock") and (now - os.path.getmtime(os.path.join(base, f))) > keep_days * 86400:
+                    os.remove(os.path.join(base, f))
+                    removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def spawn_ui():
@@ -490,8 +525,21 @@ def main():
         spawn_ui()
 
     try:
+        # 启动时先清一遍旧日志/残留，之后每 24 小时清一次：
+        # 常驻程序不能依赖「启动那一次」，但也不能每次循环都扫盘
+        try:
+            cleanup_runtime()
+        except Exception:
+            pass
+        last_cleanup = time.time()
         while not stop.is_set():
             set_phase("idle")
+            if time.time() - last_cleanup > 86400:
+                last_cleanup = time.time()
+                try:
+                    cleanup_runtime()
+                except Exception:
+                    pass
             stop.wait(0.5)
     finally:
         log("===== 核心退出 =====")
