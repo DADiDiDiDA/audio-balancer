@@ -14,6 +14,7 @@ import time
 import traceback
 
 import ipc
+import autostart
 import muter as muter_mod          # 先 import：pycaw(comtypes) 必须先于 soundcard
 import session
 import theme
@@ -488,6 +489,11 @@ def main():
         return
 
     config = Config()
+    # 便携自愈：程序被移动后，从新路径启动时把 Run 键里的旧路径改回来
+    try:
+        autostart.repair()
+    except Exception:
+        pass
     if not ipc.acquire_mutex(ipc.MUTEX_CORE):
         # 已有核心进程：叫它把界面拉出来，绝不再起一个引擎/托盘
         if session.blocked(bool(config.get("rdp_takeover", False))):

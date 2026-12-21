@@ -115,7 +115,7 @@ WASAPI 补静音就是那声轻微「刺啦」。
 | `procloop.py` | 程序增强（v1.10.16）：Application Loopback 按进程树采集单个程序 + 静音原会话去重 + `BoostManager` 按倍率混回主链；会话静音/还原、按名找 pid |
 | `device_guard.py` | 默认输出守护：用户改默认输出后自动接管为输出设备并把默认改回 CABLE；远程桌面场景下按设置交还默认输出、不再接管 |
 | `session.py` | 会话判定：本进程是否在 RDP 会话里、控制台会话是否已被远程桌面挤掉（`SM_REMOTESESSION` + `WTSQuerySessionInformation`），供引擎/守护/静音统一使用 |
-| `autostart.py` | 开机自启：读写 `HKCU\...\Run`，以 `--minimized` 启动核心 |
+| `autostart.py` | 开机自启：读写 `HKCU\...\Run`，以 `--minimized` 启动核心；`repair()` 便携自愈（核心启动时把 Run 键里指向旧位置的路径改写为当前路径） |
 
 ### 界面
 
