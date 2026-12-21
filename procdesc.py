@@ -127,9 +127,14 @@ def _scan(wanted=None):
             exe = proc.info.get("exe") or ""
         except Exception:
             continue
-        if not name or name in out:
+        if not name:
             continue
         if wanted and name not in wanted:
+            continue
+        # 同名进程可能有好几个：第一个是提权进程读不到 exe 时不能就此定案，
+        # 否则说明会一直停在「已运行」，后面那个可读的永远轮不到。
+        prev = out.get(name)
+        if prev is not None and prev["path"]:
             continue
         desc = ""
         if exe:
@@ -155,6 +160,11 @@ def describe(names, force=False, cache_dir=""):
     """
     names = [str(n).strip().lower() for n in (names or []) if str(n).strip()]
     _load_known(cache_dir)
+    if not names:
+        # 名单是空的（新装、或者用户全删了）就没有要解释的对象。
+        # 这里不能继续走 _scan("")：wanted 为空等于「全表都要」，会把机器上
+        # 两百个进程全读一遍版本资源，还把一堆无关进程写进缓存文件。
+        return {}
     now = time.monotonic()      # 墙钟回拨不该让进程说明永远停在旧结果上
     # 只扫「这一批名字」：名单增删后能立刻认出新加的程序，
     # 又不会因为没在运行的程序反复重扫（它们也记进 scanned）。

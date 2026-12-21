@@ -139,6 +139,14 @@ mixed = vals[-1]
 print("  只有大声段 %.1f  →  混入 −30dB 弱段后 %.1f（差 %.2f dB）" % (loud_only, mixed, mixed - loud_only))
 check(abs(mixed - loud_only) < 1.5, "弱段几乎不影响测量（差 < 1.5 dB）")
 
+print("\n--- 5) 极低采样率下 K 加权必须仍稳定（f0 > 奈奎斯特会发散） ---")
+for _fs in (2000, 1000, 800):
+    _sos = k_weighting_sos(_fs)
+    _stable = all(np.all(np.abs(np.roots(row[3:])) < 1) for row in _sos)
+    check(np.isfinite(_sos).all() and _stable, "%d Hz 下滤波器系数有限且稳定" % _fs)
+_sos48 = k_weighting_sos(48000)
+check(np.max(np.abs(_sos48 - OFFICIAL)) < 1e-12, "48k 系数仍与标准逐位一致（未受夹取影响）")
+
 print("\n%s（%d 项失败）" % ("全部通过" if not fails else "有失败", len(fails)))
 for f in fails:
     print("  -", f)

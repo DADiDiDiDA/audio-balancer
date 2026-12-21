@@ -927,3 +927,33 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 其余 12 项核查（DSP 边界 / muter 互操作 / 设备守护 / 睡眠唤醒 / IPC / 预设 / 布局 DPI /
   安全 / 打包 / 文档一致性）确认健全无改动；布局用离屏渲染验证 900x760 下超长进程名
   省略、行宽不溢出。
+
+## v1.10.20 补记：第四轮 15 次核查（启动时序 / 状态一致性 / 回归）
+
+- **NaN/Infinity 配置字面量彻底清掉**：`json.load` 按 Python 扩展接受 `NaN` / `Infinity`
+  字面量（非标准 JSON），`_coerce` 原来只做 `isinstance` 类型检查，非有限值能混进配置；
+  下次保存时 `json.dump` 又把 NaN 原样写回磁盘 → 配置文件变成其它工具读不了的非法 JSON。
+  修复两层：
+  1. `_coerce` 数值分支补有限性检查（`float(value) != float(value)` 或
+     `abs == inf` 返回 None 回退默认值）；
+  2. `Config.load()` 遇到「类型错误 / window_size 非法 / 规整结果 ≠ 原值」
+     （eq_gains / boost_map / effect_map / mute_note_map 归一化后不同）时
+     把该键标脏并进 `_forced` —— 只清内存不够，`save()` 以磁盘快照为底合并
+     （`k in base` 为 True 且磁盘 != 基线时才判冲突；load 标脏的键没有 base，
+     会走 `forced` 无条件覆盖），坏值在下一次任何保存时被清掉，磁盘恢复严格 JSON。
+     注意不能只标脏不标 forced：用户随后对同一键 `set()` 后，
+     `_dirty_base` 记的是修正后的默认值，与磁盘坏值不一致会误判「磁盘更新」而保留 NaN。
+  3. 标脏但**不主动写盘**（`is_dirty()` 仍为 False）：启动瞬间不碰磁盘，
+     用户改任何配置时一并清理。
+- **Qt 设备页「系统默认输出」永远显示「—」**：`DevicePage._update_actual()` 读顶层
+  `st["default_name"]`，但主进程从不写这个字段（只在看门狗日志里用
+  `guard.default_name`）；默认输出在嵌套的 `st["guard"]["default"]` 里（Tk 版一直
+  这么读）。改成与 Tk 一致的嵌套读取，并补充 guard 缺失兜底、错误尾巴（⚠ 原因 /
+  远程桌面不接管 / 虚拟声卡正常）与错误态红色提示。
+- 状态字段全景比对：生产方（main.py `st.update`：engine.status + devices +
+  mute_in_game/foreground/controlled/muted/audio_procs/guard/core_version/ts）与
+  消费方（Qt 各页 sync / Tk `_watch_status`）逐字段核对，除上条外全部一致，
+  `_st_str/_st_list` 兜底覆盖到位。
+- 回归：`verify_persist` 139/139（新增 NaN/Infinity 清理 12 项）、
+  `verify_qt_ui` 105/105（新增 guard 默认输出 4 项）、`verify_program_boost` 45/45、
+  `verify_eq` 51/51，其余 12 套全绿。

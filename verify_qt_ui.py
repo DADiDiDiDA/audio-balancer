@@ -217,6 +217,8 @@ def main():
         "paused": None, "inputs": ["CABLE Output"], "outputs": ["耳机"],
         "output": "耳机", "out_mode": "raw", "muted": ["a.exe"],
         "foreground": "game.exe", "mute_in_game": True, "controlled": 1,
+        "guard": {"default": "CABLE Input (VB-Audio)", "virtual": "CABLE Input",
+                  "restored": 0, "error": None, "rdp": False},
     }
     ok = True
     for page in win.pages:
@@ -232,6 +234,31 @@ def main():
     check("侧栏状态跟着更新", "运行中" in win.side_status.text(), win.side_status.text())
     check("响度表拿到 LUFS", win.page_loud.meter._lufs == -18.4,
           win.page_loud.meter._lufs)
+    # 系统默认输出读嵌套 guard.default（以前误读顶层 default_name，永远显示 —）
+    devp = win.page_device
+    devp._update_actual()
+    check("设备页默认输出读 guard.default",
+          "CABLE Input (VB-Audio)" in devp.default_lbl.text(),
+          devp.default_lbl.text())
+    check("设备页显示虚拟声卡正常尾巴", "虚拟声卡 · 正常" in devp.default_lbl.text(),
+          devp.default_lbl.text())
+
+    # guard 异常时（设备守护报错）尾巴与颜色都要跟上
+    fake_guard_err = dict(fake, guard={"default": "耳机", "virtual": "",
+                                       "restored": 0, "error": "找不到虚拟声卡",
+                                       "rdp": False})
+    win.status = fake_guard_err
+    devp._update_actual()
+    check("guard.error 显示在默认输出行",
+          "找不到虚拟声卡" in devp.default_lbl.text() and "虚拟声卡 · 正常" not in
+          devp.default_lbl.text(), devp.default_lbl.text())
+
+    # guard 缺失时不能崩、显示占位符（旧核心不带 guard 字段）
+    win.status = dict(fake)
+    win.status.pop("guard", None)
+    devp._update_actual()
+    check("guard 缺失时显示占位符", "—" in devp.default_lbl.text()
+          and "None" not in devp.default_lbl.text(), devp.default_lbl.text())
 
     fake2 = dict(fake, running=False, error="x", lufs=None, gain_db=None)
     win._update_side_status(fake2)
@@ -362,6 +389,78 @@ def main():
         if hit:
             stale.append(f"{w.__class__.__name__}:{hit[0]}")
     check("浅色下没有控件留用深色主题前景色", not stale, stale[:6])
+
+    print("\n== 10.5) 切肤后可见自绘控件必须重绘（全局 QSS repolish 机制） ==")
+    # 自绘控件（Card/ToggleSwitch/SettingRow…）没有 refresh_theme 协议，
+    # 它们靠 QApplication.setStyleSheet() 的全量 repolish 触发重绘、在 paintEvent
+    # 里实时读 THEME.p。这条靠事件过滤器实测：切肤后 Paint 计数必须增长。
+    # 如果有人把 QSS 从 qApp 挂到主窗口或别处，这个测试会立刻失败。
+    from PySide6.QtCore import QEvent as _QEvent
+    from PySide6.QtCore import QObject as _QObject
+    from ui_qt.qt_widgets import ToggleSwitch as _TS, Card as _Card, SettingRow as _SR
+    from ui_qt.qt_backdrop import BACKDROP
+
+    class _PaintProbe(_QObject):
+        def __init__(self, name):
+            super().__init__()
+            self.name = name
+            self.paints = 0
+
+        def eventFilter(self, _o, ev):
+            if ev.type() == _QEvent.Paint:
+                self.paints += 1
+            return False
+
+    # 挂过滤器前先切到响度页：隐藏页（QStackedWidget 非当前页）本来就不重绘，
+    # 挂在它们身上测 Paint 计数没有意义，必须测当前可见页。
+    # 前面第 9 段关过窗口：先重新显示，否则没有 Paint 事件可测。
+    win.show()
+    for _ in range(10):
+        app.processEvents()
+    win._on_nav("loudness")
+    for _ in range(10):
+        app.processEvents()
+    probes = []
+    for w in win.page_loud.findChildren(QWidget):
+        if isinstance(w, (_Card, _TS, _SR)) and w.isVisible() \
+                and not w.visibleRegion().isEmpty():
+            # 只探视口内真正可见的：QScrollArea 里滚出视口的控件收不到 Paint
+            # 事件是 Qt 的正常行为（不会被绘制），挂在它们身上没意义。
+            pr = _PaintProbe(f"{type(w).__name__}#{len(probes)}")
+            w.installEventFilter(pr)
+            probes.append((pr, w))
+    for _ in range(10):
+        app.processEvents()
+    before = [pr.paints for pr, _w in probes]
+    # 来回切两次，确保至少触发一次真实 repolish + 重绘
+    qt_theme.THEME.set_mode("dark")
+    win.apply_theme()
+    qt_theme.THEME.set_mode("light")
+    win.apply_theme()
+    for _ in range(10):
+        app.processEvents()
+    stale_paint = [pr.name for i, (pr, _w) in enumerate(probes)
+                   if pr.paints <= before[i]]
+    if app.platformName() == "offscreen":
+        check("离屏平台跳过 Paint 计数（无真实绘制）", True)
+    else:
+        check("探到至少 3 个可见自绘控件", len(probes) >= 3, len(probes))
+        check("切肤后可见自绘控件全部重绘", not stale_paint, stale_paint[:6])
+
+    # BACKDROP 缓存键必须包含 皮肤+明暗+模糊：否则换主题后玻璃底会残留旧色
+    import inspect as _inspect
+    _bsrc = _inspect.getsource(BACKDROP.render)
+    check("BACKDROP 缓存键含皮肤/明暗/模糊",
+          "p.id" in _bsrc and "p.dark" in _bsrc and "blur" in _bsrc)
+    _ssrc = _inspect.getsource(BACKDROP.snapshot)
+    check("snapshot() 每次清空取样缓存", "_snap_cache.clear()" in _ssrc)
+
+    # auto 模式：系统明暗信号即时生效
+    qt_theme.THEME.set_mode("auto")
+    qt_theme.THEME.set_system_dark(True)
+    check("auto 模式系统深色立即生效", qt_theme.THEME.is_dark)
+    win._on_system_scheme(Qt.ColorScheme.Light)
+    check("系统明暗信号切浅色生效", not qt_theme.THEME.is_dark)
 
     print("\n== 11) 均衡曲线拖动与推子联动 ==")
     eq2 = win.page_eq

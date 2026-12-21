@@ -261,6 +261,12 @@ def volume_curve(v, ref=0.20, max_db=10.0):
         v = 1.0    → 10^(max_db/20)（默认 +10dB ≈ 3.16 倍）
     这样 20% 是舒服的正常音量，往上到 100% 还能一路增大。
     """
+    v = float(v)
+    if not np.isfinite(v):
+        # 驱动/虚拟声卡偶尔会返回 NaN（IAudioEndpointVolume 读到坏值）。
+        # 放过去的话增益变 NaN，整条链路输出全变静音，用户只看到"突然没声音"。
+        # 这里当满音量处理：宁可大声也别无声，用户可以自己往下调。
+        v = 1.0
     v = float(min(max(v, 0.0), 1.0))
     if v <= 0.0:
         return 0.0

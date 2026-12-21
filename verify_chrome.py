@@ -5,7 +5,9 @@
   1) 客户区铺满整个窗口（非客户区为 0），说明标题栏真的没有了；
   2) 命中测试：标题区 = HTCAPTION（可拖/可双击最大化/可贴边）、
      窗口按钮 = HTCLIENT（点得到）、四周 = HTLEFT/HTTOP…（原生缩放）；
-  3) 尺寸不漂：连续三次「启动 → 存尺寸」，配置里的值保持不变。
+  3) 最大化贴工作区：抹掉非客户区后系统给的外框是「屏幕外扩一圈」，
+     必须改贴工作区，否则底部/侧边会被裁掉约 9px；
+  4) 尺寸不漂：连续三次「启动 → 存尺寸」，配置里的值保持不变。
 
 用法：python verify_chrome.py
 """
@@ -135,7 +137,39 @@ for i, name in enumerate(("最小化", "最大化", "关闭")):
     check(f"{name}按钮点得到（HTCLIENT）", hit(bx, by) == 1, hit(bx, by))
 check("按钮不覆盖内容区标题（x 在窗口右半段）", btns[0][0] > cw * 0.7, btns[0])
 
-print("== 3) 尺寸不漂 ==")
+print("== 3) 最大化贴工作区 ==")
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.wintypes.DWORD),
+                ("rcMonitor", ctypes.wintypes.RECT),
+                ("rcWork", ctypes.wintypes.RECT),
+                ("dwFlags", ctypes.wintypes.DWORD)]
+
+
+u.MonitorFromWindow.restype = ctypes.c_void_p
+u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.wintypes.DWORD]
+u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+root.state("zoomed")
+for _ in range(10):
+    root.update()
+cw_m, ch_m = chrome.client_size(root)
+mi = _MONITORINFO()
+mi.cbSize = ctypes.sizeof(_MONITORINFO)
+mon = u.MonitorFromWindow(ctypes.c_void_p(hwnd), 2)
+check("取到显示器信息", bool(mon) and bool(u.GetMonitorInfoW(mon, ctypes.byref(mi))))
+ww = mi.rcWork.right - mi.rcWork.left
+wh = mi.rcWork.bottom - mi.rcWork.top
+check("最大化客户区 == 工作区宽", cw_m == ww, f"client={cw_m} work={ww}")
+check("最大化客户区 == 工作区高", ch_m == wh, f"client={ch_m} work={wh}")
+root.state("normal")
+for _ in range(8):
+    root.update()
+check("还原后尺寸与初始一致", chrome.window_size(root) == (958, 837),
+      chrome.window_size(root))
+check("还原后状态回到 normal", root.state() == "normal", root.state())
+
+print("== 4) 尺寸不漂 ==")
 saved = []
 for i in range(3):
     w, h = app._save_size()

@@ -23,7 +23,7 @@ import procdesc
 from config import DEFAULTS
 from presets import EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS, VERSION
 from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter
-from .qt_theme import THEME, tint
+from .qt_theme import THEME, rgba, tint
 from .qt_widgets import (Badge, Card, ElideLabel, SegmentedControl, SettingGroup,
                         SettingRow, ThemedCombo, ToggleSwitch)
 
@@ -1799,8 +1799,26 @@ class DevicePage(Page):
                 out, "（已绕过音效）" if mode == "raw" else "（经系统音效）"))
         else:
             self.actual_lbl.setText("实际输出：—")
-        d = _st_str(st, "default_name")
-        self.default_lbl.setText("系统默认输出：%s" % (d or "—"))
+        # 系统默认输出在嵌套的 guard 状态里（主进程把设备守护的状态原样放进来），
+        # Tk 版也是这么读的。这里不能用顶层 default_name —— 那是个不存在的键，
+        # 永远显示「—」。
+        g = st.get("guard")
+        if not isinstance(g, dict):
+            g = {}
+        d = _st_str(g, "default")
+        tail = ""
+        if _st_str(g, "error"):
+            tail = "　⚠ %s" % _st_str(g, "error")
+        elif _st_str(g, "rdp"):
+            tail = "　· 远程桌面：不接管"
+        elif _st_str(g, "virtual"):
+            tail = "　（虚拟声卡 · 正常）"
+        self.default_lbl.setText("系统默认输出：%s%s" % (d or "—", tail))
+        if _st_str(g, "error"):
+            self.default_lbl.setStyleSheet(
+                "color: %s;" % rgba(THEME.p.danger, 1.0))
+        else:
+            self.default_lbl.setStyleSheet("")
 
     def _set_devices(self, ins, outs):
         cur_in = self.cb_in.value() or ""

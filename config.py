@@ -180,6 +180,14 @@ DEFAULTS = {
     "window_size": "940x790",
 }
 
+# 历史上确实废弃过、且留在磁盘上会被误当作生效的键。
+# 落盘时只清理这几个；其余未知键一律原样保留 —— 双进程和升级期间必然会出现
+# 「旧核心 + 新界面」共存，旧进程若把所有不认识的键都删掉，新版刚写进去的
+# 配置就被削平了（用户看到的是「升级后设置全丢」）。
+_OBSOLETE_KEYS = frozenset({
+    "mute_others_in_game",     # v1.9 起删除：与「前台音量」互相打架
+})
+
 
 _SIZE_RE = re.compile(r"^\s*(\d{2,5})\s*[xX×*]\s*(\d{2,5})\s*$")
 
@@ -264,11 +272,23 @@ def _coerce(default, value):
 
     配置文件被手工编辑/脚本写坏时（"block_ms": null、"target_lufs": "abc"），
     以前 get() 原样返回，界面 float() 直接抛异常 → 整页渲染失败、刷新链断掉。
+
+    数值还要查「有限性」：json.load 按 Python 扩展接受 NaN / Infinity 字面量
+    （不是标准 JSON），它们能通过 isinstance 检查却没有任何有效含义 ——
+    放进配置后保存时 json.dump 会把 NaN 原样写回磁盘，文件就变成非法 JSON，
+    其它工具（PowerShell / jq / 文本编辑器）再也读不了。这里对非有限值
+    按类型错误处理：回退默认值，留 load_error 给界面提示。
     """
     if isinstance(default, bool):
         return value if isinstance(value, bool) else None
     if isinstance(default, (int, float)):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            if not float(value) == float(value) \
+                    or abs(float(value)) == float("inf"):
+                return None
+        except (TypeError, ValueError, OverflowError):
             return None
         return value
     if isinstance(default, str):
@@ -301,16 +321,24 @@ def config_dir():
         return _CONFIG_DIR
     fallback = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AudioBalancer")
     for cand in (app_dir(), fallback):
+        # 探测文件必须每个进程一个名字：核心和界面几乎同时启动，共用一个
+        # ".write_test" 时后到者会先删掉前者刚建的文件 —— 前者 os.remove 抛
+        # FileNotFoundError，被判成「目录不可写」而回落到 %APPDATA%。
+        # 结果就是两个进程指着两份不同的 config.json，界面改什么都没反应。
+        probe = os.path.join(cand, ".write_test_%d_%s"
+                             % (os.getpid(), os.urandom(3).hex()))
         try:
             os.makedirs(cand, exist_ok=True)
-            probe = os.path.join(cand, ".write_test")
             with open(probe, "w") as f:
                 f.write("1")
-            os.remove(probe)
-            _CONFIG_DIR = cand
-            return cand
         except Exception:
             continue
+        try:
+            os.remove(probe)
+        except OSError:
+            pass            # 删不掉不代表写不进去，留着也无害
+        _CONFIG_DIR = cand
+        return cand
     _CONFIG_DIR = app_dir()      # 都不可写：维持原路径，让上层照常报到日志
     return _CONFIG_DIR
 
@@ -406,34 +434,68 @@ class Config:
                             continue
                         v = _coerce(DEFAULTS[k], v)
                         if v is None:
-                            # 类型不对就保留默认值，并记下来让界面提示
+                            # 类型不对（含 NaN/Infinity 字面量）就保留默认值，
+                            # 并记下来让界面提示。
                             self.load_error = "配置项 %s 的类型不对，已改用默认值" % k
+                            # 标脏：下次保存把磁盘上的坏值清掉。只清内存不够 ——
+                            # save() 以磁盘快照为底合并，坏键不在 dirty 键里就会
+                            # 原样写回，NaN 残留成别的工具读不了的非法 JSON。
+                            # 必须同时进 _forced：磁盘上的值是坏的，基线比对会把
+                            # 内存修正值误判成「别人改过」而保留 NaN（无条件覆盖）。
+                            self._dirty_keys.add(k)
+                            self._forced.add(k)
                             continue
                         if k == "window_size" and not window_size_ok(v):
                             self.load_error = ("配置项 window_size 不是合法尺寸（%r），"
                                                "已改用默认值" % v)
+                            self._dirty_keys.add(k)
+                            self._forced.add(k)
                             continue
                         if k == "eq_gains":
+                            raw = v
                             v = _norm_eq_gains(v)
-                        if k == "program_boost_map":
+                            if v != raw:      # 规整掉 NaN/越界后与原值不同 → 落盘修正
+                                self._dirty_keys.add(k)
+                                self._forced.add(k)
+                        elif k == "program_boost_map":
+                            raw = v
                             v = _norm_boost_map(v)
+                            if v != raw:
+                                self._dirty_keys.add(k)
+                                self._forced.add(k)
                         elif k == "program_effect_map":
+                            raw = v
                             v = _norm_effect_map(v)
+                            if v != raw:
+                                self._dirty_keys.add(k)
+                                self._forced.add(k)
                         elif k == "mute_note_map":
                             # 这个键从 v1.8.5 起就存在：老用户磁盘上已有自己的
                             # 备注表，直接替换默认值会让新增的中文名永远看不到。
                             # 合并：磁盘上已有的键（含手写成空串的清空意图）优先，
                             # 没写过的键用新版默认补齐。合并结果落盘后即为升级。
+                            raw = v
                             merged = dict(DEFAULTS[k])
                             for nk, nv in v.items():
                                 if isinstance(nv, str):
                                     merged[str(nk or "").strip().lower()] = nv
                             v = merged
+                            if v != raw:
+                                self._dirty_keys.add(k)
+                                self._forced.add(k)
                         if self._data.get(k) != v:
                             self._data[k] = v
                             changed = True
                     if changed:
                         self._version += 1
+            else:
+                # 顶层不是对象（[] / "text" / null / 42）：手工编辑写坏，
+                # 或者同步/备份软件把文件截断成了别的 JSON 片段。
+                # 以前这里静默全用默认值 —— 用户只看到「所有设置莫名重置」，
+                # 日志里一条线索都没有，原文件也会在下次保存时被整份覆盖。
+                self.load_error = ("配置文件顶层不是对象（%s），已全部改用默认值"
+                                   % type(data).__name__)
+                self._quarantine()
         except FileNotFoundError:
             pass
         except Exception as exc:
@@ -506,9 +568,14 @@ class Config:
                                 conflicts.add(ik)
                                 if ik in before:
                                     disk[ik] = before[ik]
-                        # 旧版本写过、这一版已经删掉的键（如 mute_others_in_game）
-                        # 不要再写回磁盘，否则它会一直躺在配置里被误以为还生效
-                        data = {k: v for k, v in disk.items() if k in DEFAULTS}
+                        # 只清理「这一版明确删掉的键」，不能把所有未知键都删掉：
+                        # 双进程 + 升级期间很容易出现「旧核心 + 新界面」共存，
+                        # 旧进程一落盘就把新版写的新键全删了（实测 brand_new_key
+                        # 在旧进程 set() 一次后即消失），下次新版启动看到的是被
+                        # 削平的配置 —— 用户会以为刚设的东西全丢了。
+                        # 白名单显式列出历史上真正废弃的键，其余未知键原样保留。
+                        data = {k: v for k, v in disk.items()
+                                if k not in _OBSOLETE_KEYS}
                 except Exception:
                     pass
             tmp = None

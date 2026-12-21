@@ -585,23 +585,44 @@ class TruePeakLimiter:
 
 
 def _downmix_matrix(n):
-    """按声道数生成 n×2 的下混矩阵（缓存，块间复用）。"""
+    """按声道数生成 n×2 的下混矩阵（缓存，块间复用）。
+
+    各档的 WAV 声道顺序不一样，不能一律按 5.1 的下标套：
+      1        : FC                      → 复制到左右
+      2        : FL FR                   → 直通
+      3        : FL FR FC                （3.0，少见）
+      4 (quad) : FL FR BL BR             ← 没有中置！第 3/4 是后环绕
+      5        : FL FR FC BL BR          ← 没有 LFE！第 4/5 是后环绕
+      6 (5.1)  : FL FR FC LFE BL BR
+      7/8(7.1) : FL FR FC LFE BL BR SL SR
+    把 4ch 当 5.1 处理会让 BR 整条丢掉、5ch 会让两个环绕都丢掉 —— 表现是
+    「环绕声没了 / 右后方音乐听不见」。
+    """
     m = _DOWNMIX_CACHE.get(n)
     if m is not None:
         return m
+    s = 0.70710678
     m = np.zeros((n, 2))
     if n >= 1:
         m[0, 0] = 1.0
     if n >= 2:
         m[1, 1] = 1.0
-    if n >= 3:                      # FC 中置
-        m[2, 0] = m[2, 1] = 0.70710678
-    if n >= 6:                      # BL BR 后环绕
-        m[4, 0] = 0.70710678
-        m[5, 1] = 0.70710678
-    if n >= 8:                      # SL SR 侧环绕
-        m[6, 0] = 0.70710678
-        m[7, 1] = 0.70710678
+    if n == 3:                      # FL FR FC
+        m[2, 0] = m[2, 1] = s
+    elif n == 4:                    # quad: FL FR BL BR（第 3/4 是后环绕）
+        m[2, 0] = s
+        m[3, 1] = s
+    elif n == 5:                    # FL FR FC BL BR（没有 LFE）
+        m[2, 0] = m[2, 1] = s
+        m[3, 0] = s
+        m[4, 1] = s
+    elif n >= 6:                    # 5.1 / 7.1：FL FR FC LFE BL BR [SL SR]
+        m[2, 0] = m[2, 1] = s       # FC
+        m[4, 0] = s                 # BL（下标 3 是 LFE，不计）
+        m[5, 1] = s                 # BR
+        if n >= 8:                  # SL SR
+            m[6, 0] = s
+            m[7, 1] = s
     _DOWNMIX_CACHE[n] = m
     return m
 

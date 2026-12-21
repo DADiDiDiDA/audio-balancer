@@ -402,6 +402,21 @@ for bad in ("", "940", "x790", "940x", "10x10", "940x790x2", None):
 for good in ("940x790", "900x760", "1600X1000", " 1280 x 800 "):
     check("window_size_ok(%r) = True" % (good,), window_size_ok(good))
 
+print("== 21.5) 顶层不是对象的配置必须报错并留备份（不能静默全重置） ==")
+import glob as _glob  # noqa: E402
+from config import DEFAULTS as _DEFAULTS  # noqa: E402
+for _payload, _tag in (([1, 2, 3], "list"), ("hello", "str"), (None, "null"), (42, "int")):
+    _d = tempfile.mkdtemp(prefix="ab_top_")
+    _p = os.path.join(_d, "config.json")
+    with open(_p, "w", encoding="utf-8") as _f:
+        json.dump(_payload, _f)
+    _c = Config(path=_p)
+    check("顶层 %s：报错而不是静默" % _tag, bool(_c.load_error), _c.load_error)
+    check("顶层 %s：原文件已另存 .corrupt 备份" % _tag,
+          len(_glob.glob(_p + ".corrupt-*")) == 1)
+    check("顶层 %s：仍能用默认值正常工作" % _tag,
+          _c.get("block_ms") == _DEFAULTS["block_ms"] and _c.get("eq_gains") is not None)
+
 M.foreground_info = lambda: ("other.exe", 424242)
 
 print("== 22) 未定义的配置键会被记下来（拼写错误不会静默丢失） ==")
@@ -531,6 +546,148 @@ check("save 写盘期间的新改动不被磁盘快照覆盖", c8.get("output_de
 c8.save()
 _disk8 = json.load(open(p8, encoding="utf-8"))
 check("竞态新改动下一轮正确落盘", _disk8.get("output_device") == "C", _disk8)
+
+print("== 26) 升级场景：未知键保留 / 废弃键清理 / 配置目录探测不撞车 ==")
+# (A) 双进程升级期间必然出现「旧核心 + 新界面」共存。旧进程落盘时如果
+#     把所有不认识的键都删掉，新版刚写进去的配置就被削平了。
+p9 = os.path.join(tempfile.mkdtemp(prefix="ab_fwd_"), "config.json")
+with open(p9, "w", encoding="utf-8") as _f:
+    json.dump({"target_lufs": -20.0, "brand_new_key": 42,
+               "nested_new": {"x": 1}, "mute_others_in_game": True}, _f)
+c9 = Config(p9)
+c9.set("target_lufs", -21.0)
+c9.save_now()
+_d9 = json.load(open(p9, encoding="utf-8"))
+check("旧进程落盘保留新版写的新键", _d9.get("brand_new_key") == 42
+      and isinstance(_d9.get("nested_new"), dict), sorted(_d9))
+check("旧进程落盘仍清理历史废弃键", "mute_others_in_game" not in _d9, sorted(_d9))
+check("自己认识的键正常落盘", _d9.get("target_lufs") == -21.0, _d9.get("target_lufs"))
+check("废弃键清单是显式白名单", CFG._OBSOLETE_KEYS == frozenset({"mute_others_in_game"}),
+      CFG._OBSOLETE_KEYS)
+
+# (B) 配置目录探测：核心与界面几乎同时启动，共用一个 ".write_test" 时
+#     后到者会删掉前者刚建的文件，前者被判成「不可写」而回落到 APPDATA ——
+#     两个进程从此指着两份 config.json，界面改什么都没反应。
+import config as _C2
+_w9 = tempfile.mkdtemp(prefix="ab_dirprobe_")
+_C2.app_dir = lambda: _w9
+_C2._CONFIG_DIR = ""
+_probe_re = None
+_orig_open9 = open
+
+
+class _Racer:
+    """模拟另一进程在同一瞬间完成「建 .write_test 再删掉」。"""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __call__(self, path, *a, **k):
+        f = _orig_open9(path, *a, **k)
+        base = os.path.basename(str(path))
+        if base.startswith(".write_test"):
+            try:
+                os.remove(path)      # 另一进程的 os.remove 抢先执行了
+            except OSError:
+                pass
+        return f
+
+
+import builtins as _bi
+_bi.open = _Racer(_w9)
+try:
+    _d9dir = _C2.config_dir()
+finally:
+    _bi.open = _orig_open9
+check("另一进程删探测文件也不误判为不可写", _d9dir == _w9, _d9dir)
+check("探测文件用进程独立名字（无 .write_test 残留）",
+      not any(x.startswith(".write_test") for x in os.listdir(_w9)),
+      os.listdir(_w9))
+
+# (C) 状态文件与日志必须跟着配置目录走。装进 Program Files 时 exe 目录只读，
+#     若还写在那里：界面读不到状态 → 12 秒宽限期后自己关掉；日志静默丢失。
+#     注意这两个路径是模块导入时按 config_dir() 定下的常量，本测试前面把
+#     app_dir 改成了临时目录 —— 所以这里校验「定义方式」而不是「当前值」：
+#     源码里必须用 config_dir()，不能用 app_dir()。
+import ipc as _ipc2  # noqa: E402
+import inspect as _insp
+import main as _M2  # noqa: E402
+_src_ipc = _insp.getsource(_ipc2)
+_src_main = _insp.getsource(_M2)
+check("状态文件按 config_dir() 定义（不写 exe 目录）",
+      "STATUS_PATH = os.path.join(config_dir()" in _src_ipc
+      and "app_dir()" not in _src_ipc.split("STATUS_PATH =")[1].split("\n")[0],
+      _ipc2.STATUS_PATH)
+check("日志文件按 config_dir() 定义（不写 exe 目录）",
+      "LOG_PATH = os.path.join(config_dir()" in _src_main, _src_main[:0])
+_custom = tempfile.mkdtemp(prefix="ab_status_")
+_orig_sp = _ipc2.STATUS_PATH
+_ipc2.STATUS_PATH = os.path.join(_custom, "s.json")
+try:
+    check("状态可写并可读回", _ipc2.write_status({"v": 1})
+          and _ipc2.read_status().get("v") == 1)
+finally:
+    _ipc2.STATUS_PATH = _orig_sp
+
+print("== 27) 配置文件里的 NaN/Infinity 字面量必须被清掉（v1.10.20） ==")
+# json.load 按 Python 扩展接受 NaN / Infinity / -Infinity（非标准 JSON）。
+# 它们能通过 isinstance 数值检查却没有任何有效含义，放进配置后保存时
+# json.dump 会把 NaN 原样写回磁盘 → 配置文件变成别的工具读不了的非法 JSON。
+# 现在 _coerce 对非有限值回退默认值，并在 load() 里标脏标 forced，
+# 下次任何一次保存都会把磁盘上的坏值清掉。
+import math as _math  # noqa: E402
+pA = os.path.join(tempfile.mkdtemp(prefix="ab_nan_"), "config.json")
+with open(pA, "w", encoding="utf-8") as _f:
+    json.dump({"target_lufs": float("nan"), "max_boost_db": float("inf"),
+               "block_ms": float("-inf"), "loud_preset": None,
+               "enabled": "yes", "eq_gains": [float("nan"), 99.0, "x", 3.0]},
+              _f)
+cA = Config(pA)
+check("NaN 目标响度回退默认", cA.get("target_lufs") == _DEFAULTS["target_lufs"],
+      cA.get("target_lufs"))
+check("Infinity 提升上限回退默认", cA.get("max_boost_db") == _DEFAULTS["max_boost_db"],
+      cA.get("max_boost_db"))
+check("-Infinity 块长回退默认", cA.get("block_ms") == _DEFAULTS["block_ms"],
+      cA.get("block_ms"))
+check("null 预设回退默认", cA.get("loud_preset") == _DEFAULTS["loud_preset"],
+      repr(cA.get("loud_preset")))
+check("类型错的布尔回退默认", cA.get("enabled") is True)
+eg = cA.get("eq_gains")
+check("eq_gains 坏段被规整（NaN→0、99→12、'x'→0）",
+      eg == [0.0, 12.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], eg)
+check("坏值记了 load_error", bool(cA.load_error), cA.load_error)
+check("load 标脏但不主动写盘", not cA.is_dirty()
+      and "target_lufs" in cA._dirty_keys, (cA.is_dirty(), sorted(cA._dirty_keys)))
+# 触发一次保存：磁盘上的坏值应被清掉，且严格 JSON 可序列化
+cA.set("mute_enabled", False)
+cA.save_now()
+dA = json.load(open(pA, encoding="utf-8"))
+check("保存后磁盘坏值被清掉",
+      all(isinstance(dA.get(k), (int, float))
+          and _math.isfinite(dA[k]) for k in ("target_lufs", "max_boost_db",
+                                              "block_ms")), dA)
+try:
+    json.dumps(dA, allow_nan=False)
+    _strict_ok = True
+except ValueError:
+    _strict_ok = False
+check("保存后文件是严格 JSON（allow_nan=False 能序列化）", _strict_ok, dA)
+
+print("== 28) 坏值清理不吞用户随后对同一键的修改（v1.10.20） ==")
+pB = os.path.join(tempfile.mkdtemp(prefix="ab_nanuser_"), "config.json")
+with open(pB, "w", encoding="utf-8") as _f:
+    json.dump({"target_lufs": float("nan")}, _f)
+cB = Config(pB)
+cB.set("target_lufs", -23.0)          # 用户随后真的改成了 -23
+cB.save_now()
+dB = json.load(open(pB, encoding="utf-8"))
+check("用户随后改的值不被清理机制吞掉", dB.get("target_lufs") == -23.0, dB)
+try:
+    json.dumps(dB, allow_nan=False)
+    _strict_ok2 = True
+except ValueError:
+    _strict_ok2 = False
+check("清理后仍是严格 JSON", _strict_ok2, dB)
 
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")

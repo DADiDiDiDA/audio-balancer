@@ -17,12 +17,15 @@ import ipc
 import muter as muter_mod          # 先 import：pycaw(comtypes) 必须先于 soundcard
 import session
 import theme
-from config import Config, app_dir
+from config import Config, app_dir, config_dir
 from device_guard import DeviceGuard
 from engine import Engine
 from muter import Muter, ensure_com
+from presets import VERSION
 
-LOG_PATH = os.path.join(app_dir(), "音频均衡器.log")
+# 日志跟状态文件一样跟着配置目录走：程序装进 Program Files 之后
+# exe 旁边写不进去，日志会静默丢失 —— 出问题时恰恰最需要它。
+LOG_PATH = os.path.join(config_dir(), "音频均衡器.log")
 LOG_MAX = 1024 * 1024      # 超过 1MB 就轮转成 .log.1（常驻几天能涨到几 MB）
 
 
@@ -346,6 +349,11 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                     "muted": list(muter.muted or []),
                     "audio_procs": procs_payload,
                     "guard": guard.status() if guard else {},
+                    # 核心自己的版本号。升级后常出现「新界面 + 旧核心」共存
+                    # （旧核心还在托盘里跑，没被替换掉），旧核心不认识新字段，
+                    # 界面读到的是缺项/旧语义，看起来就是「新功能不生效」。
+                    # 界面拿这个值和新界面自己的版本比，不一致就提示重启核心。
+                    "core_version": VERSION,
                 })
                 # 内容没变就别写盘：静音时每秒 5 次「建临时文件 + 原子替换」纯属
                 # 折腾磁盘。最长 1 秒兜底写一次，界面判活（>15s 认为核心没了）依旧安全。
@@ -380,24 +388,61 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
 
 def watchdog(guard, stop):
     """盯住控制线程：卡在哪一步、卡了多久，直接写进日志。"""
-    last = time.time()
+    last_heartbeat = time.time()
+    stuck_logged = False
+    last_stuck_log = 0.0
     while not stop.is_set():
         stop.wait(5)
         if stop.is_set():
             return
-        now = time.time()
-        stuck = now - PHASE["since"]
-        if stuck > 8:
-            log("控制线程卡在「%s」已 %.0f 秒" % (PHASE["name"], stuck))
-            continue
-        if now - last >= 30:
-            last = now
-            log("心跳 guard.ticks=%d 默认=%s 注入=%d 错误=%s 阶段=%s"
-                % (guard.ticks if guard else -1,
-                   (guard.default_name if guard else "") or "-",
-                   guard.restored if guard else -1,
-                   (guard.error if guard else None) or "-",
-                   PHASE["name"]))
+        got = watchdog_tick(guard, stuck_logged, last_stuck_log,
+                            last_heartbeat, time.time())
+        stuck_logged, last_stuck_log, last_heartbeat, logs = got
+        for m in logs:
+            log(m)
+
+
+_WD_STUCK_SEC = 8.0              # 超过这么久算卡死
+_WD_STUCK_REPEAT = 60.0          # 卡死期间日志节流：每 60 秒才补一条进度
+
+
+def watchdog_tick(guard, stuck_logged, last_stuck_log, last_heartbeat, now):
+    """看门狗单拍判定（纯函数，便于单测）。
+
+    返回 (stuck_logged, last_stuck_log, last_heartbeat, logs)。
+
+    卡死日志必须节流：控制线程卡住时本函数每 5 秒被调一次，不节流的话一次
+    长时间卡死（会话枚举能卡几分钟）会把日志刷出几百行同一句话，1MB 轮转后
+    真正有价值的最后状态反而被挤掉 —— 卡死诊断功能毁掉了自己的诊断依据。
+    策略：进入卡死记 1 条 → 之后每 60 秒记 1 条进度 → 恢复记 1 条收尾。
+    """
+    logs = []
+    stuck = now - PHASE["since"]
+    if stuck > _WD_STUCK_SEC:
+        if not stuck_logged:
+            stuck_logged = True
+            last_stuck_log = now
+            logs.append("控制线程卡在「%s」已 %.0f 秒（超过 %d 秒视为卡死）"
+                        % (PHASE["name"], stuck, int(_WD_STUCK_SEC)))
+        elif now - last_stuck_log >= _WD_STUCK_REPEAT:
+            last_stuck_log = now
+            # 秒数都在涨，列一个「持续时间」就够定位了
+            logs.append("控制线程仍在「%s」卡死，持续 %.0f 秒"
+                        % (PHASE["name"], stuck))
+        return stuck_logged, last_stuck_log, last_heartbeat, logs
+    if stuck_logged:
+        stuck_logged = False
+        logs.append("控制线程已从「%s」恢复（卡了 %.0f 秒）"
+                    % (PHASE["name"], stuck))
+    if now - last_heartbeat >= 30:
+        last_heartbeat = now
+        logs.append("心跳 guard.ticks=%d 默认=%s 注入=%d 错误=%s 阶段=%s"
+                    % (guard.ticks if guard else -1,
+                       (guard.default_name if guard else "") or "-",
+                       guard.restored if guard else -1,
+                       (guard.error if guard else None) or "-",
+                       PHASE["name"]))
+    return stuck_logged, last_stuck_log, last_heartbeat, logs
 
 
 def main():
@@ -436,7 +481,9 @@ def main():
     threading.Thread(target=watchdog, args=(guard, stop), daemon=True).start()
 
     ensure_com()
+    set_phase("engine.start")
     engine.start()
+    set_phase("idle")
 
     # 双击 exe 默认把界面带出来；开机自启（--minimized）只跑核心
     if "--minimized" not in sys.argv and not config.get("start_minimized", False):
@@ -444,6 +491,7 @@ def main():
 
     try:
         while not stop.is_set():
+            set_phase("idle")
             stop.wait(0.5)
     finally:
         log("===== 核心退出 =====")

@@ -207,6 +207,29 @@ class FakeGuard:
 autostart.is_enabled = lambda: False
 autostart.set_enabled = lambda v: None
 
+print("== 9.5) 多声道下混：不同声道数的布局不能错位 ==")
+from dsp import downmix_to_stereo  # noqa: E402
+
+_s = 0.70710678
+_b4 = np.zeros((8, 4)); _b4[:, 3] = 1.0          # quad: BR
+_o4 = downmix_to_stereo(_b4)
+check("4ch 的 BR 折进右声道（不能丢）",
+      abs(_o4[0, 0]) < 1e-9 and abs(_o4[0, 1] - _s) < 1e-6, _o4[0])
+_b5 = np.zeros((8, 5)); _b5[:, 3] = 1.0; _b5[:, 4] = 1.0   # 5ch: BL BR
+_o5 = downmix_to_stereo(_b5)
+check("5ch 的两个环绕分别折进左右",
+      abs(_o5[0, 0] - _s) < 1e-6 and abs(_o5[0, 1] - _s) < 1e-6, _o5[0])
+_b6 = np.zeros((8, 6)); _b6[:, 3] = 1.0          # 5.1 的 LFE
+_o6 = downmix_to_stereo(_b6)
+check("5.1 的 LFE 不计入（避免低频过载）",
+      abs(_o6[0, 0]) < 1e-9 and abs(_o6[0, 1]) < 1e-9, _o6[0])
+_b8 = np.zeros((8, 8)); _b8[:, 6] = 1.0; _b8[:, 7] = 1.0    # 7.1 侧环绕
+_o8 = downmix_to_stereo(_b8)
+check("7.1 的侧环绕折进左右",
+      abs(_o8[0, 0] - _s) < 1e-6 and abs(_o8[0, 1] - _s) < 1e-6, _o8[0])
+_b2 = np.zeros((8, 2)); _b2[:, 0] = 1.0
+check("立体声直通不改动", np.allclose(downmix_to_stereo(_b2), _b2))
+
 print("== 10) 界面：预设 / 归零 / 推子 ==")
 check("预设都是十段且不超 ±12",
       all(len(s) == 10 and max(abs(x) for x in s) <= 12.0

@@ -20,8 +20,6 @@ from ctypes import wintypes
 WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
 WM_NCDESTROY = 0x0082
-WM_GETMINMAXINFO = 0x0024
-WM_SETCURSOR = 0x0020
 
 HTCLIENT = 1
 HTCAPTION = 2
@@ -64,11 +62,39 @@ _user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND,
                                     wintypes.UINT, _WPARAM, _LPARAM]
 _user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.IsZoomed.argtypes = [wintypes.HWND]
+_user32.IsZoomed.restype = wintypes.BOOL
+_user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+_user32.MonitorFromWindow.restype = wintypes.HMONITOR
+
+MONITOR_DEFAULTTONEAREST = 0x00000002
 
 
 class _RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD),
+                ("rcMonitor", _RECT),
+                ("rcWork", _RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
+def _work_area(hwnd):
+    """窗口所在显示器的工作区（不含任务栏）。拿不到返回 None。"""
+    try:
+        mon = _user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not mon:
+            return None
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not _user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            return None
+        return mi.rcWork
+    except Exception:
+        return None
 
 
 class _NCCALCSIZEPARAMS(ctypes.Structure):
@@ -90,13 +116,6 @@ class _Frame:
 
 _frames = {}          # hwnd -> _Frame
 _procs = {}           # hwnd -> (_WNDPROC, old_proc)
-
-
-def _dpi_scale():
-    try:
-        return _user32.GetDpiForSystem() / 96.0
-    except Exception:
-        return 1.0
 
 
 def _client_point(hwnd, lparam):
@@ -182,30 +201,6 @@ def window_size(root):
     return 0, 0
 
 
-def set_window_size(root, w, h):
-    """直接按外框尺寸设窗口（绕过 Tk 那套「客户区 + 边框」的算法）。
-
-    自绘标题栏后客户区 == 窗口，但 Tk 仍以为自己带边框：`wm geometry` 会把
-    边框再加一圈，导致「存下来的尺寸 → 下次启动」越走越大。这里用 SetWindowPos
-    设死外框，Tk 收到 WM_SIZE 后自己更新 winfo_width/height。
-    """
-    if sys.platform != "win32":
-        return False
-    try:
-        hwnd = toplevel_hwnd(root)
-        if not hwnd:
-            return False
-        _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
-                                         ctypes.c_int, ctypes.c_int,
-                                         ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-        _user32.SetWindowPos(hwnd, None, 0, 0, int(w), int(h),
-                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
-        root.update_idletasks()
-        return True
-    except Exception:
-        return False
-
-
 def client_size(root):
     """当前客户区尺寸（物理像素）。比 winfo_width() 可靠：后者要等 Tk 处理完
     WM_SIZE 才更新，紧接着改尺寸时读到的还是旧值。"""
@@ -263,6 +258,15 @@ def install(root, title_h=44, border=6, exclude=None):
                         # 照样留着 —— 只 return 0 是这一整套里最容易踩的坑。
                         params = ctypes.cast(
                             lp, ctypes.POINTER(_NCCALCSIZEPARAMS)).contents
+                        if _user32.IsZoomed(h):
+                            # 最大化时系统把窗口外框故意放大一圈（-9..屏幕+9），
+                            # 让边框延伸到屏幕外，看起来「没有边框」。我们把非客户区
+                            # 抹成 0 之后这圈就变成真的越界：任务栏那一侧被遮住、
+                            # 内容被裁掉约 9px。这里直接贴回工作区。
+                            wa = _work_area(h)
+                            if wa is not None:
+                                params.rgrc[0] = wa
+                                return 0
                         params.rgrc[0] = params.rgrc[1]
                         return 0
                     if msg == WM_NCHITTEST:

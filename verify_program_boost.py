@@ -228,6 +228,79 @@ check("死采集条目被 drop 后重建（换成新采集器）",
       and mgr9._capture_dead(ent9["pl"]) is False,
       "ent=%s" % ("新对象" if ent9 and ent9["pl"] is not _dead_pl else ent9))
 
+print("== 10) COM 生命周期：保活条目不能立刻回收 / _drop 异常也要清账 ==")
+# (A) _prune_act_keep 只能在「回调完成 且 过了 TTL」之后回收。
+#     以前一置位 done 就回收，但 done 只代表 GetResult 回调走完，Windows
+#     还持着那套 handler/params，稍后销毁时才调 Release —— 条目已被 GC，
+#     系统回头就是访问已释放内存：进程段错误，现场抓不到 Python 异常
+#     （实测连续 3 轮启停采集器必崩）。
+import time as _time
+_keep_len = len(procloop._ACT_KEEP)
+_now = _time.monotonic()
+
+
+class _Ev:
+    def __init__(self, on):
+        self._on = on
+
+    def is_set(self):
+        return self._on
+
+
+# 刚完成回调（TTL 内）：必须留着
+procloop._ACT_KEEP[:] = [
+    (None, None, None, None, None, None, None, None, _Ev(True), _now)]
+procloop._prune_act_keep()
+check("回调刚完成时保活条目不被回收（防 Windows 回头调已释放内存）",
+      len(procloop._ACT_KEEP) == 1, len(procloop._ACT_KEEP))
+# 完成回调且已过 TTL：可以回收
+procloop._ACT_KEEP[:] = [
+    (None, None, None, None, None, None, None, None, _Ev(True),
+     _now - procloop._KEEP_TTL - 1)]
+procloop._prune_act_keep()
+check("完成回调且过了 TTL 才回收", len(procloop._ACT_KEEP) == 0,
+      len(procloop._ACT_KEEP))
+# 回调还没回来（done 未置位）：无论如何都要留着
+procloop._ACT_KEEP[:] = [
+    (None, None, None, None, None, None, None, None, _Ev(False),
+     _now - procloop._KEEP_TTL - 999)]
+procloop._prune_act_keep()
+check("回调未返回的条目永不被回收", len(procloop._ACT_KEEP) == 1,
+      len(procloop._ACT_KEEP))
+# 硬上限仍在
+procloop._ACT_KEEP[:] = [
+    (None, None, None, None, None, None, None, None, _Ev(False), _now)
+    for _ in range(procloop._MAX_KEEP + 7)]
+procloop._prune_act_keep()
+check("保活列表有硬上限（不会无界增长）",
+      len(procloop._ACT_KEEP) == procloop._MAX_KEEP, len(procloop._ACT_KEEP))
+procloop._ACT_KEEP[:] = [None] * 0
+check("硬上限足够大（不频繁激活时不需要丢弃）", procloop._MAX_KEEP >= 128,
+      procloop._MAX_KEEP)
+
+# (B) _drop 里 restore_sessions 抛异常也必须把账清掉。
+#     否则那批记录永远留在 _muted 里、被 _persist 写进状态文件，
+#     程序退出后重启也不会再尝试还原 —— 用户程序永久没声音。
+_bm = procloop.BoostManager.__new__(procloop.BoostManager)
+import threading as _th2
+_bm._lock = _th2.RLock()
+_bm._caps = {}
+_bm._muted = {"sess-A": (111, False)}
+_bm._stop = _th2.Event()
+_bm.config = mock.MagicMock()
+_bm.config.path = os.path.join(tempfile.mkdtemp(prefix="ab_drop_"), "config.json")
+_persisted = []
+_orig_save = procloop._save_mute_state
+procloop._save_mute_state = lambda cfg, m: _persisted.append(dict(m))
+try:
+    with mock.patch.object(procloop, "restore_sessions",
+                           side_effect=RuntimeError("COM busy")):
+        _bm._drop(111)
+finally:
+    procloop._save_mute_state = _orig_save
+check("还原抛异常也要清掉静音账（否则永久没声音）", _bm._muted == {}, _bm._muted)
+check("还原异常后仍会落盘一次空账", _persisted == [{}], _persisted)
+
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

@@ -42,26 +42,35 @@ _CAPTURE_IID = "{C8ADBD64-E71E-48A0-A4DE-185C395CD317}"   # IAudioCaptureClient
 _IID_IAUDIOCLIENT = None
 _MMDEVAPI = None
 _ACT_KEEP = []        # 激活期间必须保活的 ctypes 回调/参数对象（见 _activate）
-_MAX_KEEP = 64        # 超时未回调的最多保留这么多份，防止长期运行无界增长
+_MAX_KEEP = 256       # 硬上限：超了才丢最老的，防止长期运行无界增长
+_KEEP_TTL = 120.0     # 回调完成后还要再抱这么久才允许回收（见 _prune_act_keep）
 
 
 def _prune_act_keep():
-    """回收已回调完成的保活对象；超时未回调的只留最近 _MAX_KEEP 份。
+    """回收保活对象 —— 只回收「回调完成且已过了很久」的条目。
 
-    每个条目末尾是 done 事件。回调走完（且调用方已释放 operation）后，Windows
-    不再持有这些对象，留着只是白占内存；反复启停程序时每轮都会激活一次，
-    必须有回收，否则这个列表会随使用时长线性增长。
+    为什么不能一置位 done 就回收：done 只表示 IActivateAudioInterfaceCompleted
+    回调里已经拿到 GetResult，**不代表 Windows 已经放下我们伪造的那套 COM
+    handler**。ActivateAudioInterfaceAsync 之后系统还持着 handler/params 指针，
+    稍后销毁时才调 Release（那正是我们提供的 release 桩）。条目一被回收，这些
+    ctypes 对象就被 GC，系统再回头调就是访问已释放内存 —— 表现为进程直接
+    段错误退出（实测：连续 3 轮启停采集器必崩，且崩在下一轮激活里，现场
+    完全没有 Python 异常可抓）。
+
+    所以这里改成「done 已置位 且 距创建超过 _KEEP_TTL」才回收，另外保留一份
+    硬上限兜底（真到上限时说明连续激活了几百次，最早那些早已稳定，丢最老的）。
+    每个条目只有几个小对象，几百条也就几十 KB。
     """
-    for ent in list(_ACT_KEEP):
-        # 回调已完成，或超时已达 60s（Windows 不会再回调），都可以回收。
-        if len(ent) > 9 and (ent[8].is_set() or time.monotonic() - ent[9] > 60):
-            try:
-                _ACT_KEEP.remove(ent)
-            except ValueError:
-                pass
-    while len(_ACT_KEEP) > _MAX_KEEP:
-        _ACT_KEEP.pop(0)
-
+    now = time.monotonic()
+    keep = []
+    for ent in _ACT_KEEP:
+        if len(ent) > 9 and ent[8].is_set() and now - ent[9] > _KEEP_TTL:
+            continue          # 安全回收
+        keep.append(ent)
+    if len(keep) > _MAX_KEEP:
+        keep = keep[-_MAX_KEEP:]
+    if len(keep) != len(_ACT_KEEP):
+        _ACT_KEEP[:] = keep
 # 激活/采集相关的 COM 结构（与 audioclientactivationparams.h / audioclient.h 对齐）
 class _ComObj(ctypes.Structure):
     _fields_ = [("vtbl", ctypes.c_void_p)]
@@ -302,6 +311,8 @@ class ProcessLoopback:
         except Exception:
             pass
         hev = None
+        cap = 0
+        cap_rel = None
         try:
             from ctypes import POINTER, cast, c_void_p, byref
             CGUID = _CGUID
@@ -334,7 +345,15 @@ class ProcessLoopback:
 
             res = client.GetService(byref(CGUID(_CAPTURE_IID)))
             cap_ptr = res[0] if isinstance(res, tuple) else res
+            # GetService 返回的是**独立的引用**。这里有个容易漏的点：comtypes 的
+            # 返回值包装对象只活在这一行，它被回收时会还掉「GetService 给的那份」，
+            # 而我们在 while 循环里一直用原始指针 cap 调 GetBuffer/ReleaseBuffer ——
+            # 等于在用别人的引用。为此自己 AddRef 一次，并在 finally 里 Release，
+            # 让这份引用的生命周期完全掌握在自己手里。
             cap = cast(cap_ptr, c_void_p).value
+            cap_add = _RELEASE_T(_vfn(cap, 1, _RELEASE_T))
+            cap_rel = _RELEASE_T(_vfn(cap, 2, _RELEASE_T))
+            cap_add(cap)
             if not cap:
                 raise RuntimeError("GetService(IAudioCaptureClient) 失败")
 
@@ -394,6 +413,15 @@ class ProcessLoopback:
                 except Exception:
                     pass
             self._hev = None
+            # IAudioCaptureClient 那份引用必须还回去（GetService 给的，被 comtypes
+            # 包装还掉后我们又 AddRef 过一次，这里正好抵消）。必须在 CoUninitialize
+            # 之前做：跨 CoUninitialize 释放接口是未定义行为。
+            if cap:
+                try:
+                    cap_rel(cap)
+                except Exception:
+                    pass
+                cap = 0
             try:
                 ctypes.windll.ole32.CoUninitialize()
             except Exception:
@@ -836,7 +864,16 @@ class BoostManager:
         # 不在任何现存目标树里的静音，还原（rec[0] 是 pid）
         restore = {k: rec for k, rec in list(self._muted.items()) if rec[0] not in still}
         if restore:
-            restore_sessions(restore)
+            # restore_sessions 里是逐条 COM 调用，会话正好在退出、端点正在切换时
+            # 单条失败很常见。以前这里没有 try：一次异常就跳过下面的 pop/_persist，
+            # 那批记录永远留在 _muted 里 —— 之后既不会再尝试还原（它已经不在任何
+            # 目标树里），又会被 _persist 写进状态文件，程序就永久没声音了。
+            # 所以失败也要把记录清掉：宁可少还原一次（进程本身就退出了，会话随之
+            # 消失），也不能留一条永远还不掉的账。
+            try:
+                restore_sessions(restore)
+            except Exception:
+                pass
             for p in restore:
                 self._muted.pop(p, None)
             self._persist()

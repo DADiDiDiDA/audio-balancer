@@ -11,9 +11,15 @@ import json
 import os
 import tempfile
 
-from config import app_dir
+from config import config_dir
 
-STATUS_PATH = os.path.join(app_dir(), ".audiobalancer_status.json")
+# 状态文件必须和配置放同一个目录：配置在便携目录时它就在 exe 旁边，
+# 配置回落到 %APPDATA% 时它也跟着过去。
+# 早先这里用的是 app_dir()（exe 所在目录）：程序放进 Program Files 或任何
+# 只读位置时，两个进程都写不进状态文件 —— 界面读不到状态 → 12 秒宽限期
+# 一到就按「核心已退出」自己关掉，用户看到的是「界面一打开就没了」。
+STATUS_NAME = ".audiobalancer_status.json"
+STATUS_PATH = os.path.join(config_dir(), STATUS_NAME)
 
 # 用 Global\ 而非 Local\：Local 内核对象按会话隔离，远程桌面会另开一个会话，
 # 导致每个会话各起一个核心进程、抢同一个 CABLE 设备（表现：报「找不到 CABLE」

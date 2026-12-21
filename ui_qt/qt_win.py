@@ -157,6 +157,8 @@ class MainWindow(QWidget):
         self._grace_until = time.time() + 12.0
         self._mtime = 0.0
         self._last_st = 0.0
+        # 核心版本不一致只提示一次（每 250ms 弹一次会盖住真正的操作反馈）
+        self._core_ver_warned = False
 
         THEME.set_preset(str(config.get("ui_preset", "acrylic") or "acrylic"))
         mode = str(config.get("ui_theme", "auto") or "auto")
@@ -533,6 +535,7 @@ class MainWindow(QWidget):
             st = None
         if st:
             self.status = st
+            self._check_core_version(st)
             for page in self.pages:
                 try:
                     page.sync(st)
@@ -547,6 +550,26 @@ class MainWindow(QWidget):
             if age > 15:
                 # 核心没了：界面跟着退（与 Tk 版一致）
                 self.close()
+
+    def _check_core_version(self, st: dict) -> None:
+        """界面与核心版本不一致时提示一次。
+
+        升级覆盖 exe 时旧核心通常还在托盘里跑（它正持有 CABLE 设备），新界面
+        连上去看到的是旧核心写的状态：新字段缺失、旧字段语义不同，用户看到
+        的是「新功能点了没反应」。这里只做提示，不强制重启 —— 重启核心会打断
+        正在处理的音频，什么时候重启交给用户决定。
+        """
+        if self._core_ver_warned:
+            return
+        ver = st.get("core_version")
+        if not isinstance(ver, str) or not ver or ver == VERSION:
+            return
+        self._core_ver_warned = True
+        try:
+            self.toast.show_text("核心仍在运行旧版本 v%s，请从托盘退出后重新打开" % ver,
+                                 ok=False)
+        except Exception:
+            pass
 
     def _update_side_status(self, st: dict) -> None:
         p = THEME.p

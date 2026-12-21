@@ -169,7 +169,74 @@ def main():
           not no_desc.desc_lbl.isHidden() and no_desc.desc_lbl.text() == "",
           (no_desc.desc_lbl.isHidden(), no_desc.desc_lbl.text()))
 
-    print("\n== 8) 畸形 status 字段不崩界面 ==")
+    print("\n== 8) procdesc：进程说明缓存与扫描范围 ==")
+    import procdesc
+
+    def reset_pd():
+        procdesc._known = {}
+        procdesc._known_path = ""
+        procdesc._known_dirty = False
+        procdesc._cache.clear()
+        procdesc._cache.update({"at": 0.0, "map": {}, "scanned": set()})
+
+    class _P:
+        def __init__(self, name, exe):
+            self.info = {"name": name, "exe": exe}
+
+    # 空名单：不能全表扫描，也不能往缓存文件里塞无关进程
+    reset_pd()
+    tmp2 = tempfile.mkdtemp(prefix="ab_pd_verify_")
+    seen = []
+
+    def _iter_stub(fields=None):
+        seen.append(1)
+        return iter([])
+
+    orig_iter = procdesc.psutil.process_iter
+    procdesc.psutil.process_iter = _iter_stub
+    try:
+        out = procdesc.describe([], cache_dir=tmp2)
+    finally:
+        procdesc.psutil.process_iter = orig_iter
+    check("空名单返回空 dict", out == {}, out)
+    check("空名单不遍历进程表", not seen, len(seen))
+    check("空名单不生成缓存文件",
+          not os.path.exists(os.path.join(tmp2, "procdesc_cache.json")))
+
+    # 同名多进程：第一个读不到 exe，后一个能读到 —— 必须补上，不能定案在空路径
+    reset_pd()
+
+    def _iter_dup(fields=None):
+        return iter([_P("dup.exe", ""), _P("dup.exe", r"C:\x\dup.exe")])
+
+    def _vs(path, key="ProductName"):
+        return "重复进程说明" if path else ""
+
+    orig_iter = procdesc.psutil.process_iter
+    orig_vs = procdesc._version_string
+    procdesc.psutil.process_iter = _iter_dup
+    procdesc._version_string = _vs
+    try:
+        out = procdesc.describe(["dup.exe"], cache_dir=tmp2)
+    finally:
+        procdesc.psutil.process_iter = orig_iter
+        procdesc._version_string = orig_vs
+    rec = out.get("dup.exe") or {}
+    check("同名进程取到可读的那个 exe", rec.get("path") == r"C:\x\dup.exe", rec)
+    check("同名进程说明来自可读副本", rec.get("text") == "重复进程说明", rec)
+
+    # 完全没见过的进程名 → 未运行，且不抛异常
+    reset_pd()
+    out = procdesc.describe(["_no_such_proc_9527.exe"], cache_dir=tmp2)
+    check("未知进程显示「未运行」",
+          (out.get("_no_such_proc_9527.exe") or {}).get("text") == "未运行", out)
+
+    # 名字里的空白/大小写要归一化，空字符串要丢掉
+    reset_pd()
+    out = procdesc.describe(["  _No_Such_Proc_9527.EXE  ", "", "   "], cache_dir=tmp2)
+    check("名单名归一化为小写", list(out.keys()) == ["_no_such_proc_9527.exe"], list(out))
+
+    print("\n== 9) 畸形 status 字段不崩界面 ==")
     for bad in ({"muted": "bad", "foreground": 123, "audio_procs": "oops"},
                 {"muted": [None, 7], "audio_procs": [None, {}, ["x.exe", True]]},
                 {"foreground": "bh3.exe", "audio_procs": [["y.exe"]]}):

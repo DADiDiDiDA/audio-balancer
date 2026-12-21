@@ -28,9 +28,24 @@ HP_Q = 0.5003270373238773
 _VB_EXP = 0.4996667741545416
 
 
+def _safe_f0(f0, fs):
+    """把设计频率夹在 (0, fs*0.45) 内。
+
+    BS.1770 的高架滤波器中心 1681.97 Hz：采样率低于 ~3.8 kHz 时它已经越过
+    奈奎斯特，k = tan(pi*f0/fs) 变成负数，极点被推到单位圆外 —— 滤波器指数
+    发散，响度读数直接变成 inf/NaN，AGC 会跟着乱拉增益。正常设备不会是这么
+    低的采样率，但虚拟声卡/异常驱动上报什么值都不奇怪，这里必须夹住。
+    """
+    f0 = float(f0)
+    lim = float(fs) * 0.45
+    if not np.isfinite(f0) or f0 <= 0.0:
+        return max(lim * 0.5, 1.0)
+    return min(max(f0, 1.0), max(lim, 1.0))
+
+
 def _shelf_sos(fs):
     """第一级：高架滤波器（+4 dB @ 高频），双线性变换 + 频率预畸变。"""
-    k = np.tan(np.pi * SHELF_F0 / fs)
+    k = np.tan(np.pi * _safe_f0(SHELF_F0, fs) / fs)
     vh = 10.0 ** (SHELF_GAIN_DB / 20.0)
     vb = vh ** _VB_EXP
     a0 = 1.0 + k / SHELF_Q + k * k
@@ -44,7 +59,7 @@ def _shelf_sos(fs):
 
 def _highpass_sos(fs):
     """第二级：RLB 高通（38 Hz），同样的预畸变双线性设计。"""
-    k = np.tan(np.pi * HP_F0 / fs)
+    k = np.tan(np.pi * _safe_f0(HP_F0, fs) / fs)
     a0 = 1.0 + k / HP_Q + k * k
     return np.array([1.0, -2.0, 1.0,
                      1.0,

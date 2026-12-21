@@ -1493,8 +1493,8 @@ class AppWindow:
         p.text(x, y + 34, "%s v%s" % (APP_TITLE, VERSION), 10, pal["sub"])
 
         cy = y + 62
-        p.card(x, cy, w, 258)
-        p.text(x + 24, cy + 26, "一个程序做三件事", 11, bold=True)
+        p.card(x, cy, w, 296)
+        p.text(x + 24, cy + 26, "一个程序做四件事", 11, bold=True)
         p.text(x + 24, cy + 54, "响度均衡", 10, pal["accent"], bold=True)
         p.text(x + 24, cy + 72,
                "把节目响度拉进目标范围：偏小的提上来、偏大的压下去，再经软限幅送到耳机。",
@@ -1507,30 +1507,37 @@ class AppWindow:
         p.text(x + 24, cy + 168,
                "名单里的程序切到后台就静音，回到前台按设定音量恢复。",
                9, pal["sub"], width=w - 48, anchor="nw")
-        p.divider(x + 24, cy + 198, w - 48)
-        p.text(x + 24, cy + 214,
+        p.text(x + 24, cy + 198, "程序增强", 10, pal["accent"], bold=True)
+        p.text(x + 24, cy + 216,
+               "单独把某个程序提到 100%~150%（进程级回环采集后混回主链路），"
+               "并可在它到前台时自动套一档 EQ 音效。设置项在 Qt 界面（默认界面）的"
+               "「程序增强」页；此回退界面只读其配置，不会改动。",
+               9, pal["sub"], width=w - 48, anchor="nw")
+        # 上面这段说明会折成 2 行（约 cy+216 ~ cy+244），分隔线必须让开
+        p.divider(x + 24, cy + 254, w - 48)
+        p.text(x + 24, cy + 270,
                "只读系统音量滑块、绝不修改它；也不改各程序音量（自动静音例外：退出时按原值恢复）。",
                9, pal["dim"], width=w - 48, anchor="nw")
 
-        p.card(x, cy + 270, w, 188)
-        p.text(x + 24, cy + 292, "开机自启", 11, bold=True)
-        p.help(x + 24 + ui_kit.text_width("开机自启", 11, True) + 12, cy + 292,
+        p.card(x, cy + 308, w, 188)
+        p.text(x + 24, cy + 330, "开机自启", 11, bold=True)
+        p.help(x + 24 + ui_kit.text_width("开机自启", 11, True) + 12, cy + 330,
                "登录 Windows 时静默启动核心：托盘常驻、不弹界面，声音处理立刻可用。")
-        p.text(x + 24, cy + 316,
+        p.text(x + 24, cy + 354,
                "开机时静默启动核心（托盘常驻、不弹界面），声音处理立即就绪。",
                9, pal["sub"], width=w - 96, anchor="nw")
-        p.toggle(x + w - 24 - 46, cy + 290, autostart.is_enabled, self._on_autostart)
+        p.toggle(x + w - 24 - 46, cy + 328, autostart.is_enabled, self._on_autostart)
 
-        p.divider(x + 24, cy + 350, w - 48)
-        p.text(x + 24, cy + 366, "配置文件", 9, pal["dim"])
-        p.text(x + 24, cy + 386, (self.config.path or ""), 9, pal["sub"],
+        p.divider(x + 24, cy + 388, w - 48)
+        p.text(x + 24, cy + 404, "配置文件", 9, pal["dim"])
+        p.text(x + 24, cy + 424, (self.config.path or ""), 9, pal["sub"],
                width=w - 48, anchor="nw")
-        p.text(x + 24, cy + 422,
+        p.text(x + 24, cy + 460,
                "端到端延迟默认约 %d ms，可在「音频设备」里用缓冲滑块调节"
                % int(_latency_ms(self.config.get("block_ms", 15))),
                9, pal["dim"])
 
-        ay = cy + 470
+        ay = cy + 508
         p.card(x, ay, w, 96)
         p.text(x + 24, ay + 20, "外观", 11, bold=True)
         p.help(x + 24 + ui_kit.text_width("外观", 11, True) + 12, ay + 20,
@@ -1619,6 +1626,11 @@ class AppWindow:
                 self._set_foot("频率均衡已启用 · 改动立刻生效并自动保存", pal["sub"])
         elif waiting:
             self._set_foot("等待声音进入 CABLE：在 Windows 里播放任意声音即可开始", pal["warn"])
+        elif self._core_ver_mismatch(st):
+            # 升级覆盖 exe 后旧核心常常还在托盘里跑：它的状态缺新字段，
+            # 界面上就是「新功能点了没反应」。这里明说是版本没对上。
+            self._set_foot("核心仍在运行旧版本 v%s，请从托盘退出后重新打开"
+                           % st.get("core_version"), pal["warn"])
         else:
             self._set_foot("设置修改后立即生效并自动保存", pal["dim"])
         # 临时提示优先显示几秒（否则上面这行会立刻把它盖掉）
@@ -1632,6 +1644,13 @@ class AppWindow:
         if self.page == "device":
             self._update_default_label()
             self._update_actual_label()
+
+    def _core_ver_mismatch(self, st):
+        """核心版本和界面版本不一致（升级后旧核心还活着）。"""
+        ver = st.get("core_version")
+        if not isinstance(ver, str) or not ver:
+            return False
+        return ver != VERSION
 
     def _set_live_text(self, key, item, text):
         """实时数值只在真的变化时写回。
