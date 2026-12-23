@@ -567,6 +567,9 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 
 - 设备列表轮询 15s → 4s（热插拔切回更快）。
 - UI 判活 6s → 15s（核心枚举设备忙 2-3 秒时界面不会自己关掉）。
+  v1.14.1 修复 H9：Qt 版 `_poll()` 原先只在 `read_status()` 为空时才查 `status_age()`，
+  状态文件残留时核心卡死/退出界面仍显示冻结状态；现改为与 Tk 版一致的无条件检查
+  （`age > 15` 且过启动宽限期即 `close()`）。
 - `AudioUtilities.GetAllDevices(data_flow=EDataFlow.eRender)`：`_healthy_names`、`_release_target`、
   `_fallback_virtual` 都只看渲染端点，避免把「CABLE Output」（采集端）当默认输出。
 - `window_size` 校验（`config.window_size_ok`）：非法值退回 940x790，`load()` 记提示，

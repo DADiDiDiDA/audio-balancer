@@ -542,13 +542,16 @@ class MainWindow(QWidget):
                 except Exception:
                     pass
             self._update_side_status(st)
-        elif time.time() > self._grace_until:
+        # 判活必须无条件执行（v1.14.1 修复 H9）：旧逻辑挂在 `elif` 上，
+        # 状态文件残留时 st 恒非空，age 永远不会被检查 —— 核心卡死/退出后
+        # 界面会一直显示冻结状态。与 Tk 版 ui_main.py 的语义对齐。
+        if time.time() > self._grace_until:
             try:
                 age = ipc.status_age()
             except Exception:
                 age = 0
             if age > 15:
-                # 核心没了：界面跟着退（与 Tk 版一致）
+                # 核心没了/卡死：界面跟着退（与 Tk 版一致）
                 self.close()
 
     def _check_core_version(self, st: dict) -> None:

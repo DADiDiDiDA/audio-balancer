@@ -8,6 +8,7 @@
 import os
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -533,6 +534,37 @@ def main():
     for bad in ("inf", "-inf", "nan", "1e999"):
         check(f"FloatStepper 拒绝 {bad}", fs._parse(bad) == 50, fs._parse(bad))
     check("FloatStepper 正常值可解析", fs._parse("12.5") == 125)
+
+    print("\n== 4.7) H9 判活：核心卡死/状态残留时 Qt UI 必须退出（v1.14.1） ==")
+    import ipc as _ipc
+    _orig_read, _orig_age, _orig_close = _ipc.read_status, _ipc.status_age, win.close
+    closed = []
+    win.close = lambda: closed.append(1)
+    try:
+        stale = {"running": True, "core_version": "1.14.1", "lufs": -20.0}
+        _ipc.read_status = lambda *a, **k: dict(stale)
+        _ipc.status_age = lambda *a, **k: 20.2
+        win._grace_until = time.time() - 10
+        win._poll()
+        check("状态文件残留 + age>15 时触发 UI 退出", len(closed) == 1, closed)
+        check("判活前仍刷新过状态内容", win.status.get("lufs") == -20.0, win.status)
+
+        closed.clear()
+        _ipc.status_age = lambda *a, **k: 3.0
+        win._poll()
+        check("age<=15 时不退出", not closed)
+
+        _ipc.status_age = lambda *a, **k: 20.2
+        win._grace_until = time.time() + 10
+        win._poll()
+        check("启动宽限期内不因 age>15 误退", not closed)
+
+        _ipc.read_status = lambda *a, **k: {}
+        win._grace_until = time.time() - 10
+        win._poll()
+        check("状态文件缺失 + age>15 仍触发退出（旧行为保留）", len(closed) == 1, closed)
+    finally:
+        _ipc.read_status, _ipc.status_age, win.close = _orig_read, _orig_age, _orig_close
 
     print()
     print(f"TOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")
