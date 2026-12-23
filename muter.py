@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import time
 
 import psutil
 from comtypes import CLSCTX_ALL
@@ -54,21 +55,27 @@ def _num(cfg, key, default, lo, hi):
     return max(float(lo), min(float(hi), v))
 
 
-def _user_vol(raw):
-    """把「接管前的音量」规整成用户真正的意图。
-
-    0 不能当原值：那多半是**我们自己**压下去的（或者上一个版本压成 0 之后
-    Windows 把它记住了）。把 0 记成原值，前台恢复算出来还是 0，表现就是
-    「模拟器切到前台也没声音」，而且重启程序也救不回来。取不到/为 0 时
-    一律当 1.0 处理。
-    """
+def _user_intent(raw):
+    """把明确的音量读数规整成用户意图（0 是合法值：用户手动静音）。"""
     try:
         v = float(raw)
     except (TypeError, ValueError):
         return 1.0
-    if not math.isfinite(v) or v <= 0.01:
+    if not math.isfinite(v):
         return 1.0
-    return min(1.0, v)
+    return max(0.0, min(1.0, v))
+
+
+def _user_vol(raw):
+    """首次接管某个会话时，把「接管前的音量」规整成原值。
+
+    这里的 0 有歧义：可能是用户手动静音，也可能是**我们自己**压下去的
+    （或上一个版本压成 0 后 Windows 记住了）。首次接管没有证据区分二者，
+    按崩溃自愈优先：0 当 1.0 处理，避免前台恢复算出来还是 0、用户永远
+    救不回来。用户明确手动改过的音量走 _user_intent，0 会被保留。
+    """
+    v = _user_intent(raw)
+    return 1.0 if v <= 0.01 else v
 
 
 def foreground_info():
@@ -113,12 +120,18 @@ class Muter:
         self.controlled = 0
         self.muted = []          # 正在被压低的程序名（界面显示用）
         self.error = None
-        # 上次被我们压过的程序 -> 它原本的音量。只存内存不够：均衡器重启后
-        # 会话可能还停在 0（Windows 会记住每个程序的应用音量），此时既没有
-        # 接管记录、又把 0 当成用户意图，前台也恢复不了 —— 就是「模拟器前台
-        # 也没声音」。所以按进程名落一份小状态，重启后能认出来并还原。
+        # 上次被我们压过的程序 -> 它原本的音量（用户意图，允许 0）。只存内存
+        # 不够：均衡器重启后会话可能还停在 0（Windows 会记住每个程序的应用音量），
+        # 此时既没有接管记录、又把 0 当用户意图，前台也恢复不了 —— 就是
+        # 「模拟器前台也没声音」。所以按进程名落一份小状态，重启后能认出来并还原。
         self._saved = {}
         self._saved_written = {}
+        # 当前正被我们压在后台的程序名。用来区分「会话里的 0 是我们压的」
+        # 与「用户手动调到 0」：前者崩溃重启后要按 _saved 还原，后者是最终意图
+        # 必须保持 0，绝不触发崩溃恢复路径。
+        self._pressed = set()
+        self._pressed_written = set()
+        self._legacy_state = False      # 旧版状态文件没有 pressed 字段
         self._last_save = 0.0
         self._load_saved()
 
@@ -144,28 +157,43 @@ class Muter:
                 data = json.load(f)
             vols = data.get("volumes") if isinstance(data, dict) else None
             if isinstance(vols, dict):
-                self._saved = {str(k).lower(): _user_vol(v) for k, v in vols.items()}
+                self._saved = {str(k).lower(): _user_intent(v) for k, v in vols.items()}
                 self._saved_written = dict(self._saved)
+            if isinstance(data, dict) and "pressed" in data:
+                self._legacy_state = False
+                pr = data.get("pressed")
+                if isinstance(pr, list):
+                    self._pressed = {str(x).lower() for x in pr}
+                elif isinstance(pr, dict):
+                    self._pressed = {str(k).lower() for k, v in pr.items() if v}
+            else:
+                # 老状态文件只有 volumes（且其中的值不可能是 0）：按老规矩，
+                # 重启后看到的 0 一律当作「我们压的」，仍能走崩溃恢复。
+                self._legacy_state = True
         except Exception:
             self._saved = {}
+            self._pressed = set()
 
-    def _remember(self, now):
-        """把「进程名 -> 原音量」写盘（最多 5 秒一次，内容没变不写）。
+    def _flush_saved(self, now, immediate=False):
+        """把「进程名 -> 用户基线音量」和「正在压低的程序」写盘。
 
         以已写过的内容为底再叠加：restore() 会清空 `_orig`，若直接整份覆盖，
         刚恢复完就把记录写没了，下次启动又认不出「那些 0 是我们压的」。
         """
         cur = dict(self._saved_written)
         for rec in self._orig.values():
-            name, orig = rec[2], _user_vol(rec[0])
+            name, orig = rec[2], _user_intent(rec[0])
             if name:
                 cur[name] = orig
-        if cur == self._saved_written:
+        pressed = {n for n in self._pressed if n in cur}
+        if cur == self._saved_written and pressed == self._pressed_written:
             return
-        # 值变了可以慢慢写（5 秒一次），但「第一次压某个程序」必须立刻落盘：
-        # 刚压下就被任务管理器结束、或者程序崩溃时，这条记录是重启后唯一能
-        # 把声音还回去的依据，晚 5 秒就等于没有。
-        if not (set(cur) - set(self._saved_written)) and now - self._last_save < 5.0:
+        # 值变了可以慢慢写（5 秒一次），但「第一次压某个程序」或「用户手动
+        # 改了音量 / 压低状态变化」必须立刻落盘：刚压下/刚改完就被任务管理器
+        # 结束或崩溃时，这条记录是重启后唯一能还回声音或保住 0 的依据。
+        new_names = set(cur) - set(self._saved_written)
+        if (not immediate and not new_names and pressed == self._pressed_written
+                and now - self._last_save < 5.0):
             return
         p = self._state_path()
         if not p:
@@ -173,13 +201,41 @@ class Muter:
         try:
             tmp = p + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"volumes": cur}, f, ensure_ascii=False, indent=2)
+                json.dump({"volumes": cur, "pressed": sorted(pressed)},
+                          f, ensure_ascii=False, indent=2)
             os.replace(tmp, p)
             self._saved_written = dict(cur)
+            self._pressed_written = set(pressed)
             self._saved = dict(cur)
             self._last_save = now
         except Exception:
             pass
+
+    def _remember(self, now):
+        self._flush_saved(now)
+
+    def _update_user_baseline(self, name, val, now):
+        """前台（未被接管）期间用户手动改了音量：立即更新并落盘基线。"""
+        if not name:
+            return
+        val = _user_intent(val)
+        self._saved[name] = val
+        self._pressed.discard(name)
+        self._legacy_state = False
+        self._flush_saved(now, immediate=True)
+
+    def _set_pressed(self, name, on, now):
+        """标记/解除「这个程序正在被我们压低」，立即落盘。"""
+        if not name:
+            return
+        was = name in self._pressed
+        if on:
+            self._pressed.add(name)
+        else:
+            self._pressed.discard(name)
+        self._legacy_state = False
+        if was != bool(on):
+            self._flush_saved(now, immediate=True)
 
     def _enum(self):
         out = []
@@ -401,14 +457,27 @@ class Muter:
             if okey:
                 key = okey               # 会话标识变过：后面的记录都用迁移后的键
                 seen.add(key)            # 迁移后的键也算「本轮见过」，否则会被末尾清理掉
-            if (key not in self._orig and name
-                    and raw <= 0.01 and name in self._saved):
+            pid = int(getattr(s, "ProcessId", 0) or 0)
+            was_pressed = bool(name and name in self._pressed)
+            # 会话里的 0 有两种来源：我们压低的 / 用户手动静音的。
+            # pressed 标记（及旧版无该字段的状态文件）是区分二者的证据：
+            #   * 我们压过 → 崩溃重启后按 _saved 还原；
+            #   * 我们没压、且状态文件里有正的原值 → 用户手动 0，是最终意图，
+            #     立即把 _saved 基线改成 0，绝不能走崩溃恢复弹回原值。
+            ambiguous_zero = key not in self._orig and name and raw <= 0.01
+            manual_zero = (ambiguous_zero and not was_pressed
+                           and not self._legacy_state
+                           and name in self._saved
+                           and self._saved[name] > 0.01)
+            if ambiguous_zero and not manual_zero:
                 # 上一次运行把它压成了 0，Windows 也把这个 0 记住了（程序重启
                 # 后会话音量还是 0）。原值从状态文件里取回来，否则前台也算 0。
                 # 注意这里不能要求「它还在静音名单里」：用户删掉名单时核心进程
                 # 可能没在跑，重启后这条记录是唯一能把声音还回去的线索。
-                self._orig[key] = (self._saved[name],
-                                   int(getattr(s, "ProcessId", 0) or 0), name)
+                orig = self._saved.get(name) if name in self._saved else _user_vol(raw)
+                self._orig[key] = (orig, pid, name)
+            elif manual_zero:
+                self._update_user_baseline(name, 0.0, now)
             if listed and is_foreground:
                 # 在前台：回到「用户自己设的音量」，再乘上这个程序配的比例。
                 # 以前直接用 fg_vol（默认 100%），会把用户手动调到 30% 的游戏
@@ -418,9 +487,13 @@ class Muter:
                 if force_fg:
                     target = vol
                 else:
-                    base = (_user_vol(self._orig[key][0]) if key in self._orig
-                            else _user_vol(raw))
+                    base = (_user_intent(self._orig[key][0]) if key in self._orig
+                            else _user_intent(raw))
                     target = base * vol
+                    # 崩溃恢复完成（音量已回到基线）才解除「我们压过它」标记，
+                    # 避免恢复中途再次崩溃时把用户原值误当成手动 0。
+                    if was_pressed and raw >= base - 0.05:
+                        self._set_pressed(name, False, now)
             elif listed and mute_bg_listed and not fg_uncertain:
                 target = bg_vol          # 在后台（最小化/挂机）：静音它自己
             else:
@@ -428,8 +501,10 @@ class Muter:
                 # 以前会把 target 设成"记录的原始音量"，于是用户手动把音量调小
                 # 之后，音量条会被一点点拉回去（看起来像自己在跳）。
                 if key in self._orig:
-                    orig = self._orig.pop(key)[0]
+                    orig = _user_intent(self._orig.pop(key)[0])
                     self._vol.pop(key, None)
+                    if name in self._pressed:
+                        self._set_pressed(name, False, now)
                     try:
                         if abs(raw - orig) > 0.005:
                             s.SimpleAudioVolume.SetMasterVolume(orig, None)
@@ -444,10 +519,15 @@ class Muter:
                     # 完全放手，连「接管记录」都不留，避免退出时反而去动它
                     continue
                 # 只有真的要改它时才记原值，避免把没动过的程序也记下来
-                self._orig[key] = (_user_vol(raw), int(getattr(s, "ProcessId", 0) or 0), name)
+                self._orig[key] = (_user_vol(raw), pid, name)
             elif last is not None and abs(raw - last) > 0.05:
-                # 用户自己拖了音量条：以他的新值为基准，别再拉回旧值
-                self._orig[key] = (_user_vol(raw), int(getattr(s, "ProcessId", 0) or 0), name)
+                # 用户自己拖了音量条：以他的新值为基准（含手动 0），别再拉回旧值。
+                # 前台未被我们接管期间，同时更新落盘基线，切后台再回前台也不会
+                # 弹回旧值；压低期间（was_pressed）只更新内存，不改变原值基线。
+                val = _user_intent(raw)
+                self._orig[key] = (val, pid, name)
+                if not force_fg and not was_pressed:
+                    self._update_user_baseline(name, val, now)
 
             cur = last if last is not None else raw
             new = cur + (target - cur) * alpha
@@ -457,6 +537,9 @@ class Muter:
             try:
                 if abs(raw - new) > 0.005:
                     s.SimpleAudioVolume.SetMasterVolume(new, None)
+                if (listed and mute_bg_listed and not fg_uncertain
+                        and not is_foreground and new < self._orig[key][0] - 0.05):
+                    self._set_pressed(name, True, now)
                 if new < 0.99 and new < self._orig[key][0] - 0.05:
                     controlled += 1
                     muted.append(name or ("pid %s" % s.ProcessId))
@@ -510,7 +593,7 @@ class Muter:
                 okey = self._orig_key(s, name)
                 if not okey:
                     continue
-                orig = _user_vol(self._orig[okey][0])
+                orig = _user_intent(self._orig[okey][0])
                 # 当前值已经不等于我们上次写入的值 → 用户自己调过，别覆盖
                 last = self._vol.get(okey)
                 try:
@@ -535,6 +618,10 @@ class Muter:
             if not _pid_alive(rec[1]):
                 self._orig.pop(k, None)
                 self._vol.pop(k, None)
+        # 已不再接管的程序同时解除「我们压过它」标记，避免下次重启误判
+        active = {rec[2] for rec in self._orig.values() if rec[2]}
+        self._pressed.intersection_update(active)
+        self._flush_saved(time.time(), immediate=True)
         self.muted = []
         self.controlled = 0
 

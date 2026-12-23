@@ -715,6 +715,100 @@ cS2.save_now()
 dS2 = json.load(open(pS2, encoding="utf-8"))
 check("回默认后落盘为 local_primary", dS2.get("session_policy") == "local_primary", dS2)
 
+print("== 30) H7：用户手动 0 是最终意图，不被 _saved 弹回（v1.14.0）==")
+dH = tempfile.mkdtemp(prefix="ab_h7_")
+stateH = os.path.join(dH, "mute_state.json")
+cfgH = os.path.join(dH, "config.json")
+# 30.1 force_fg=false：后台压低 → 前台恢复 → 用户手动 0 → 后台 → 回前台仍 0
+m, cfg = make_muter(["game.exe"], cfgH)
+cfg["mute_force_fg"] = False
+M.foreground_info = lambda: ("other.exe", 424242)
+s = FakeSession("game.exe", live_pid, 1.0)
+pump(m, s, base=0, n=15)
+check("H7 后台先压到 0", s.SimpleAudioVolume.v < 0.01, s.SimpleAudioVolume.v)
+M.foreground_info = lambda: ("game.exe", live_pid)
+pump(m, s, base=100, n=20)
+check("H7 前台恢复原值 1.0", abs(s.SimpleAudioVolume.v - 1.0) < 0.02, s.SimpleAudioVolume.v)
+s.SimpleAudioVolume.v = 0.0                    # 用户手动静音
+pump(m, s, base=200, n=15)
+check("H7 前台手动 0 不回弹", s.SimpleAudioVolume.v < 0.01, s.SimpleAudioVolume.v)
+st = disk(stateH)
+check("H7 手动 0 立即写入 _saved 基线", abs(st["volumes"].get("game.exe", 1) - 0.0) < 1e-6, st)
+check("H7 手动 0 不标记为被我们压低", "game.exe" not in st.get("pressed", []), st)
+M.foreground_info = lambda: ("other.exe", 424242)
+pump(m, s, base=300, n=15)
+check("H7 再切后台仍为 0", s.SimpleAudioVolume.v < 0.01, s.SimpleAudioVolume.v)
+M.foreground_info = lambda: ("game.exe", live_pid)
+pump(m, s, base=400, n=20)
+check("H7 再回前台不被 _saved 弹回 1.0", s.SimpleAudioVolume.v < 0.01,
+      s.SimpleAudioVolume.v)
+# 30.2 重启核心后仍保持用户手动 0
+m2, cfg2 = make_muter(["game.exe"], cfgH)
+cfg2["mute_force_fg"] = False
+pump(m2, s, base=500, n=20)
+check("H7 重启核心后手动 0 仍保持", s.SimpleAudioVolume.v < 0.01,
+      s.SimpleAudioVolume.v)
+m2.restore()
+check("H7 restore 也不把手动 0 拉成 1.0", s.SimpleAudioVolume.v < 0.01,
+      s.SimpleAudioVolume.v)
+
+# 30.3 前台无 _orig 时用户手动 0（状态文件有正的基线且未被压低）
+dH2 = tempfile.mkdtemp(prefix="ab_h7b_")
+stateH2 = os.path.join(dH2, "mute_state.json")
+with open(stateH2, "w", encoding="utf-8") as f:
+    json.dump({"volumes": {"game.exe": 1.0}, "pressed": []}, f)
+m3, cfg3 = make_muter(["game.exe"], os.path.join(dH2, "config.json"))
+cfg3["mute_force_fg"] = False
+M.foreground_info = lambda: ("game.exe", live_pid)
+s3 = FakeSession("game.exe", live_pid, 0.0)
+pump(m3, s3, base=0, n=10)
+check("H7 无接管记录时手动 0 不弹回", s3.SimpleAudioVolume.v < 0.01,
+      s3.SimpleAudioVolume.v)
+check("H7 无接管记录时基线改成 0",
+      abs(disk(stateH2)["volumes"].get("game.exe", 1) - 0.0) < 1e-6, disk(stateH2))
+
+# 30.4 CRH-01（新状态格式）：后台压低态崩溃重启 → 前台仍按 _saved 还原
+dH3 = tempfile.mkdtemp(prefix="ab_h7c_")
+cfgH3 = os.path.join(dH3, "config.json")
+m4, cfg4 = make_muter(["game.exe"], cfgH3)
+cfg4["mute_force_fg"] = False
+M.foreground_info = lambda: ("other.exe", 424242)
+s4 = FakeSession("game.exe", live_pid, 0.8)
+pump(m4, s4, base=0, n=15)
+check("H7/CRH 后台压低", s4.SimpleAudioVolume.v < 0.01, s4.SimpleAudioVolume.v)
+st4 = disk(os.path.join(dH3, "mute_state.json"))
+check("H7/CRH 压低时落盘 pressed 标记", st4.get("pressed") == ["game.exe"], st4)
+check("H7/CRH 压低时基线仍是用户原值 0.8",
+      abs(st4["volumes"].get("game.exe", 0) - 0.8) < 0.02, st4)
+s4.SimpleAudioVolume.v = 0.0                    # 核心已死、Windows 记住压低的 0
+m5, cfg5 = make_muter(["game.exe"], cfgH3)
+cfg5["mute_force_fg"] = False
+M.foreground_info = lambda: ("game.exe", live_pid)
+pump(m5, s4, base=100, n=20)
+check("H7/CRH 崩溃重启后前台还原到 0.8", abs(s4.SimpleAudioVolume.v - 0.8) < 0.02,
+      s4.SimpleAudioVolume.v)
+check("H7/CRH 还原后解除 pressed 标记",
+      disk(os.path.join(dH3, "mute_state.json")).get("pressed") == [],
+      disk(os.path.join(dH3, "mute_state.json")))
+
+# 30.5 force_fg=true：显式选项语义——前台强制满音量、丢弃手动值
+dH4 = tempfile.mkdtemp(prefix="ab_h7d_")
+m6, cfg6 = make_muter(["game.exe"], os.path.join(dH4, "config.json"))
+cfg6["mute_force_fg"] = True
+M.foreground_info = lambda: ("game.exe", live_pid)
+s6 = FakeSession("game.exe", live_pid, 1.0)
+pump(m6, s6, base=0, n=10)
+s6.SimpleAudioVolume.v = 0.0
+pump(m6, s6, base=100, n=15)
+check("H7 force_fg=true 前台强制回 1.0（显式选项语义）",
+      abs(s6.SimpleAudioVolume.v - 1.0) < 0.02, s6.SimpleAudioVolume.v)
+M.foreground_info = lambda: ("other.exe", 424242)
+pump(m6, s6, base=200, n=15)
+check("H7 force_fg=true 后台仍压到 0", s6.SimpleAudioVolume.v < 0.01,
+      s6.SimpleAudioVolume.v)
+
+M.foreground_info = lambda: ("other.exe", 424242)
+
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")
 sys.exit(1 if FAIL else 0)

@@ -1449,7 +1449,7 @@ class AppWindow:
                  lambda: cfg.get("session_policy", "local_primary") == "independent",
                  self._on_rdp)
         p.text(x + 22, ty + 110,
-               "本机优先时远程桌面不处理声音、也不改系统默认输出。",
+               "本机优先时远程桌面不处理声音、也不改系统默认输出；切换策略需重启或下次启动接管生效。",
                9, pal["sub"], width=w - 48, anchor="nw")
         self.m_default = p.text(x + 22, ty + 140, "系统默认输出：—", 9, pal["dim"])
 
