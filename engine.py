@@ -446,6 +446,7 @@ class Engine:
         self._avoid_in = None      # {"name": str, "id": str}
         self._avoid_out = None
         self._avoid_sig = None     # 记下忽略当时的设备清单签名，用来发现插拔
+        self._avoid_at = None      # 临时忽略开始的时间戳：超时后自动解除（v1.14.2）
         # 上一次会话实际选中的设备（设备失效时按它来记「坏设备」）
         self._last_in = None
         self._last_out = None
@@ -550,9 +551,48 @@ class Engine:
         self._avoid_in = None
         self._avoid_out = None
         self._avoid_sig = None
+        self._avoid_at = None
+
+    def retry_device(self, dev):
+        """用户明确指名用某台设备（界面/系统默认切换）时，把它移出临时忽略。
+
+        临时忽略的意义是「这台设备现在连不上，先不占用它」；但用户再次明确
+        选择它（= 用户的当下意图）应当立刻生效，而不是被黑名单扣着选不了
+        （H3S 休眠后用户切回去无效，见 v1.14.2）。
+        """
+        k = self._dev_key(dev)
+        if not k.get("name") and not k.get("id"):
+            return
+        changed = False
+        for slot, av in (("in", self._avoid_in), ("out", self._avoid_out)):
+            if not av:
+                continue
+            match = (av.get("id") and k.get("id") and av["id"] == k["id"]) or (
+                av.get("name") and k.get("name") and av["name"] == k["name"])
+            if not match:
+                continue
+            if slot == "in":
+                self._avoid_in = None
+            else:
+                self._avoid_out = None
+            changed = True
+        if changed:
+            self._avoid_sig = None
+            self._avoid_at = None
+            self.log("用户重新选择了之前临时忽略的设备「%s」，已解除忽略" % (k.get("name") or k.get("id")))
 
     def _avoid_should_clear(self):
-        """记下忽略之后设备清单是否变过（插拔 / 重连 / 重新启用）。"""
+        """记下忽略之后设备清单是否变过（插拔 / 重连 / 重新启用）；
+        超过 10 分钟也自动解除（设备可能只是休眠了一段时间，恢复后
+        用户依然希望回到它上面）。"""
+        # 时间戳不存在（旧代码只记了设备没记时间）→ 照常按签名判定
+        if self._avoid_active():
+            try:
+                if (self._avoid_at is not None
+                        and time.time() - self._avoid_at > 600.0):
+                    return True
+            except Exception:
+                pass
         if not self._avoid_active() or self._avoid_sig is None:
             return False
         try:
@@ -564,6 +604,7 @@ class Engine:
     def _ignore_failed_devices(self):
         """把上一次会话实际用的设备记为「临时忽略」（不写配置）。"""
         cfg = self.config.view()
+        self._avoid_at = time.time()
         try:
             self._avoid_sig = self._devices_sig(sc.all_speakers())
         except Exception:
@@ -770,6 +811,8 @@ class Engine:
                 # 被临时忽略的设备清单变了（插拔 / 重连 / 重新启用）：
                 # 解除忽略，重连时先按用户配置里的偏好再试一次
                 self._clear_avoid()
+                self.log("临时忽略的设备已恢复（清单变化或超过 10 分钟），"
+                         "回到用户配置里选择的设备")
             started = time.time()
             try:
                 self._session()
@@ -801,7 +844,7 @@ class Engine:
                 # 把当前设备记为「临时忽略」（只在本进程内存里），让 _pick_*
                 # 跳过它改挑健康设备；**绝不清空用户配置里的设备偏好**，设备恢复
                 # （清单变化）后会自动回到用户原来选的设备（v1.11.1）。
-                if same_err_streak >= 15 and backoff >= 10.0:
+                if same_err_streak >= 30 and backoff >= 10.0:
                     self._ignore_failed_devices()
                     self.log("同一设备错误反复出现 %d 次，临时忽略该设备并改挑可行设备"
                              "（保留用户设备偏好）" % same_err_streak)
@@ -856,6 +899,86 @@ class Engine:
         except Exception:
             pass
 
+    def _align_output_volume(self, out_dev, in_dev, cfg):
+        """输出端点的系统音量低于「监听输入（CABLE）」时，自动对齐到同一水平。
+
+        现象（v1.14.2 现场实测）：引擎输出到真实端点时，流仍受该端点的
+        「系统音量」控制。用户把 H3S 端点音量调到 16%（听感正常），但耳机
+        端点只有 5%（约 -26 dB）——切过去声音就小一大截。
+
+        自动对齐以「监听输入端点（CABLE Input）的实际系统音量」为参照：
+          * 输出端点被静音，或音量低于 CABLE（或低于 50%）→ 抬到与 CABLE
+            一致的水平（安全区间 20%–60%）；
+          * 输出端点音量本来就 ≥ CABLE 或 ≥50% → 不动，尊重用户手调。
+        只改「输出端点」这一个端点的音量，绝不碰 CABLE Input 的滑块；
+        音量上限 60%、下限 20%，不会突然震耳也不会小到听不见。
+        """
+        try:
+            if not bool(cfg.get("align_output_volume", True)):
+                return
+            from pycaw.pycaw import AudioUtilities
+
+            def _find(name, did):
+                for d in AudioUtilities.GetAllDevices():
+                    try:
+                        if int(getattr(d.state, "value", d.state)) != 1:
+                            continue
+                    except Exception:
+                        continue
+                    nm = d.FriendlyName or ""
+                    if did and nm == name and d.id == did:
+                        return d
+                    if nm == name:
+                        return d
+                return None
+
+            # 参照：实际监听输入端点（CABLE）的系统音量
+            in_ev = None
+            in_d = _find(getattr(in_dev, "name", ""), getattr(in_dev, "id", ""))
+            if in_d is not None:
+                try:
+                    in_ev = in_d.EndpointVolume
+                except Exception:
+                    in_ev = None
+            # CABLE 自己（或找不到）时以 winvol_ref 兜底：0.2（20%）
+            if in_ev is not None:
+                try:
+                    ref_scalar = float(in_ev.GetMasterVolumeLevelScalar())
+                except Exception:
+                    ref_scalar = self._num(cfg, "winvol_ref", 0.20, 0.02, 0.8)
+                if not ref_scalar or ref_scalar > 1.0 or ref_scalar < 0.01:
+                    ref_scalar = self._num(cfg, "winvol_ref", 0.20, 0.02, 0.8)
+            else:
+                ref_scalar = self._num(cfg, "winvol_ref", 0.20, 0.02, 0.8)
+
+            ev = None
+            td = _find(getattr(out_dev, "name", ""), getattr(out_dev, "id", ""))
+            if td is not None:
+                try:
+                    ev = td.EndpointVolume
+                except Exception:
+                    ev = None
+            if ev is None:
+                return
+            muted = bool(ev.GetMute())
+            scalar = float(ev.GetMasterVolumeLevelScalar())
+            want = float(min(max(ref_scalar, 0.2), 0.6))     # 安全区间
+            # 输出端点健康（≥50% 且 ≥CABLE）且未静音 → 不动，尊重手调
+            if not muted and scalar >= 0.5 and scalar >= ref_scalar - 1e-3:
+                return
+            if abs(scalar - want) < 1e-3 and not muted:
+                return
+            try:
+                ev.SetMasterVolumeLevelScalar(float(want), None)
+                ev.SetMute(0, None)
+            except Exception:
+                return
+            self.log("输出设备「%s」系统音量过低（%d%%）或静音，已自动对齐到 %d%%"
+                     "（与监听输入 CABLE 音量一致）"
+                     % (out_dev.name, round(scalar * 100), round(want * 100)))
+        except Exception:
+            pass
+
     def _session(self):
         # 每次会话都新建一个停止信号，并把它挂到 self._stop 上（request_reload
         # 停的是「当前这一场」）。上一场里还没退干净的线程持有的是旧对象，
@@ -873,6 +996,9 @@ class Engine:
         # 的顺序变化而换到另一个 —— 听感上就是「声音自己换了个口」。
         # 顺便把端点 ID 也记上：名字会变（蓝牙重连后多一个「(2)」），ID 不会。
         self._remember_devices(cfg, in_dev, out_dev)
+        # 输出端点的系统音量低于 CABLE 输入时自动对齐（v1.14.2）：否则切到
+        # 一个音量只有 5% 的端点，声音会小一大截，看起来像「没生效」。
+        self._align_output_volume(out_dev, in_dev, cfg)
         mic = find_loopback(in_dev)
         if mic is None:
             raise RuntimeError("监听输入「%s」不支持回环采集。" % in_dev.name)

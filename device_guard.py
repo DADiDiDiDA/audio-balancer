@@ -240,6 +240,12 @@ class DeviceGuard:
         self._pre = (dev_id, name)
 
         want_back = self.virtual or self._fallback_virtual()
+        # 用户明确把默认输出切到这个设备 = 用户的当下意图：若它正被引擎
+        # 临时忽略（休眠/瞬时失效），立刻解除忽略让它生效（v1.14.2）。
+        try:
+            self.engine.retry_device({"name": name, "id": dev_id})
+        except Exception:
+            pass
         # 1) 先把这个真实设备设为新的输出设备（引擎会重连到它）
         old_out = (self.config.get("output_device") or "")
         if old_out.strip().lower() != name.strip().lower():

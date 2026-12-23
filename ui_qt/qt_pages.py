@@ -1728,6 +1728,13 @@ class DevicePage(Page):
         self.row("volume", "用 Windows 音量滑块控制声音大小",
                  "引擎只读 CABLE In 16ch 的滑块当输出增益，不会改你的滑块；关掉则按内部增益输出。", self.tg_winvol)
 
+        self.tg_align = ToggleSwitch(_b(self.cfg.get("align_output_volume", True)))
+        self.tg_align.toggled.connect(lambda v: self._set("align_output_volume", bool(v)))
+        self.row("volume", "自动对齐输出设备音量",
+                 "切到的耳机/音箱系统音量过低（或静音）时，自动抬到与 CABLE 输入一致的水平，"
+                 "避免「换了设备声音变小」。音量统一由 Windows 那个 CABLE 滑块控制。",
+                 self.tg_align)
+
         self.st_ref = FloatStepper(
             _f(self.cfg.get("winvol_ref"), 0.20) * 100, 5, 60, 1, "%", 132, scale=1,
             fmt=lambda v: "%.0f%%" % v)

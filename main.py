@@ -236,6 +236,7 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
     was_muted = False
     last_out = None
     last_warn = None
+    last_avoid = False
     last_boost_err = None
     last_switch_try = 0.0
     devices = {"inputs": [], "outputs": []}
@@ -306,6 +307,25 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 if err:
                     log("引擎异常：%s" % err)
 
+            # 设备被临时忽略（连续失败后切走）/ 恢复：托盘弹通知，用户能看到
+            # 「H3S 休眠了所以切到耳机」而不是毫无提示地换设备（v1.14.2）。
+            avoid = bool(engine._avoid_active())
+            if avoid and not last_avoid:
+                last_avoid = True
+                if icon is not None:
+                    try:
+                        icon.notify("输出设备连续出错，已临时切到其它设备（恢复后自动切回）",
+                                    "音频均衡器")
+                    except Exception:
+                        pass
+            elif not avoid and last_avoid:
+                last_avoid = False
+                if icon is not None:
+                    try:
+                        icon.notify("输出设备已恢复，正在切回你选择的设备", "音频均衡器")
+                    except Exception:
+                        pass
+
             # 实际在用的输出设备 / 「所选设备找不到」这类提示，都写进日志：
             # 用户反馈「换了设备却还是旧的声音」时，第一眼看的就是这两行。
             out_now = engine.status.get("output")
@@ -358,6 +378,24 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                         bits.append("%s %r → %r" % (labels.get(k, k),
                                                     before[i], after[i]))
                     log("配置变更（%s），重建音频链路" % "、".join(bits))
+                    # 用户/界面改了输出设备 = 当下的明确意图：若新选的设备正被
+                    # 临时忽略（休眠/瞬时失效），立即解除忽略让它生效（v1.14.2）。
+                    # 否则引擎 _pick_output 会看到黑名单里的设备又走兜底，
+                    # 表现就是「切了设备却还在旧设备上出声」。
+                    if "output_device" in changed or "output_device_id" in changed:
+                        try:
+                            engine.retry_device({
+                                "name": config.get("output_device", "") or "",
+                                "id": config.get("output_device_id", "") or ""})
+                        except Exception:
+                            pass
+                    if "input_device" in changed or "input_device_id" in changed:
+                        try:
+                            engine.retry_device({
+                                "name": config.get("input_device", "") or "",
+                                "id": config.get("input_device_id", "") or ""})
+                        except Exception:
+                            pass
                     engine.request_reload()
                 elif wake and config.is_dirty():
                     # 自己刚写了配置还没落盘（例如引擎把自动选中的设备写回去），
@@ -393,6 +431,12 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                             and now - last_switch_try > 8.0):
                         last_switch_try = now
                         log("所选输出设备「%s」重新可用，切回它" % want_out)
+                        try:
+                            engine.retry_device({
+                                "name": config.get("output_device", "") or "",
+                                "id": config.get("output_device_id", "") or ""})
+                        except Exception:
+                            pass
                         engine.request_reload()
 
             # 4) 状态文件：UI 进程只读它

@@ -1478,7 +1478,12 @@ class AppWindow:
                 tip="滑块拉到 100% 时额外增加多少 dB。加太多会让软限幅一直在工作，听感发毛。")
         p.text(x + 22, vc + 132,
                "默认 20% = 正常音量，100% = +10dB；觉得整体偏大/偏小就调上面两项。",
-               9, pal["dim"], width=w - 44)
+               9, pal["dim"], width=w - 44 - 70)
+        p.toggle(x + w - 24 - 46, vc + 126,
+                 lambda: bool(cfg.get("align_output_volume", True)), self._on_align_vol)
+        p.help(x + w - 24 - 46 - 24, vc + 132,
+               "切到的耳机/音箱系统音量过低（或静音）时自动抬到与 CABLE 一致的水平，"
+               "避免「换了设备声音变小」。开关在说明文字右侧。")
 
         by = vc + 172
         p.button(x + 22, by, 96, 34, "重新扫描", self._rescan_click, kind="ghost")
@@ -2012,6 +2017,10 @@ class AppWindow:
 
     def _on_winvol(self, v):
         self._set("use_windows_volume", bool(v))
+        self._reload_engine()
+
+    def _on_align_vol(self, v):
+        self._set("align_output_volume", bool(v))
         self._reload_engine()
 
     def _on_winvol_ref(self, v):

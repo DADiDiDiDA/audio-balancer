@@ -435,6 +435,111 @@ if len(_block) == 2:
     check("进入分支即无条件 re-load（不受 mtime 再判断限制）",
           _load_at >= 0 and _nested < 0, (_load_at, _nested))
 
+print("== 17) 输出端点音量自动对齐（v1.14.2） ==")
+import unittest.mock as _um  # noqa: E402
+# 用假端点模拟 pycaw：GetAllDevices 返回渲染端点，EndpointVolume 能读能写
+class _FakeEV:
+    """可记录的仿 IAudioEndpointVolume。"""
+    def __init__(self, muted=False, scalar=0.05):
+        self.muted = muted
+        self.scalar = scalar
+        self.calls = []
+
+    def GetMute(self):
+        return self.muted
+
+    def GetMasterVolumeLevelScalar(self):
+        return self.scalar
+
+    def SetMasterVolumeLevelScalar(self, v, _ctx):
+        self.scalar = float(v)
+        self.calls.append(("set", float(v)))
+
+    def SetMute(self, v, _ctx):
+        self.muted = bool(v)
+        self.calls.append(("mute", bool(v)))
+
+
+class _FakeEDev:
+    def __init__(self, name, did, ev):
+        self.FriendlyName = name
+        self.id = did
+        self.state = type("S", (), {"value": 1})()
+        self.EndpointVolume = ev
+
+
+def _mk_cfg(align=True, ref=0.2):
+    pth = os.path.join(TMP, "align.json")
+    with open(pth, "w", encoding="utf-8") as f:
+        json.dump({"align_output_volume": align, "winvol_ref": ref}, f)
+    return Config(path=pth)
+
+
+_ev_cable = _FakeEV(muted=False, scalar=0.25)  # CABLE Input 25%（参照）
+_ev_lo = _FakeEV(muted=False, scalar=0.05)     # 耳机端点 5%（偏小）
+_ev_hi = _FakeEV(muted=False, scalar=0.6)      # H3S 端点 60%（健康）
+_ev_mut = _FakeEV(muted=True, scalar=1.0)      # 被静音
+_edev_cable = _FakeEDev("CABLE In 16ch (VB-Audio Virtual Cable)", "in-cable", _ev_cable)
+_edev_lo = _FakeEDev("耳机 (2- Realtek(R) Audio)", "out-lo", _ev_lo)
+_edev_hi = _FakeEDev("扬声器 (QCY H3S)", "out-hi", _ev_hi)
+_edev_mut = _FakeEDev("扬声器 (静音测试)", "out-mut", _ev_mut)
+_al_cfg = _mk_cfg(align=True, ref=0.2)
+_eng_align = E.Engine(_al_cfg, log=lambda m: None)
+_inCable = type("O", (), {"name": "CABLE In 16ch (VB-Audio Virtual Cable)",
+                          "id": "in-cable"})()
+# 所有场景都在 With 内执行，避免真实枚举系统设备（那会把真机端点音量改掉）
+_patch_devs = lambda: _um.patch(
+    "engine.AudioUtilities.GetAllDevices",
+    return_value=[_edev_cable, _edev_lo, _edev_hi, _edev_mut])
+
+# 场景 A：输出端点 5% < CABLE 25% → 抬到 25%（安全区间 clamp(0.25,0.2,0.6)）
+with _patch_devs():
+    _out = type("O", (), {"name": "耳机 (2- Realtek(R) Audio)",
+                          "id": "out-lo"})()
+    _eng_align._align_output_volume(_out, _inCable, _al_cfg.view())
+check("5% 端点自动抬到 CABLE 的 25%",
+      abs(_ev_lo.scalar - 0.25) < 1e-3, _ev_lo.scalar)
+check("5% 端点调过音量（确实执行了 Set）",
+      any(c[0] == "set" for c in _ev_lo.calls), _ev_lo.calls)
+
+# 场景 B：健康端点（60% ≥ 50% 且 ≥ CABLE 25%）不动
+with _patch_devs():
+    _eng_align._align_output_volume(type("O", (), {"name": "扬声器 (QCY H3S)",
+                                                   "id": "out-hi"})(),
+                                    _inCable, _al_cfg.view())
+check("健康端点（60%）音量不动", abs(_ev_hi.scalar - 0.6) < 1e-3, _ev_hi.scalar)
+check("健康端点没有 Set 调用",
+      not any(c[0] == "set" for c in _ev_hi.calls), _ev_hi.calls)
+
+# 场景 C：被静音且音量 100% 的端点 → 解除静音并抬到 25%
+with _patch_devs():
+    _eng_align._align_output_volume(type("O", (), {"name": "扬声器 (静音测试)",
+                                                   "id": "out-mut"})(),
+                                    _inCable, _al_cfg.view())
+check("静音端点解除静音", _ev_mut.muted is False, _ev_mut.muted)
+check("静音端点音量对齐到 25%（原来 100%）",
+      abs(_ev_mut.scalar - 0.25) < 1e-3, _ev_mut.scalar)
+
+# 场景 D：对齐开关关闭 → 什么都不做
+_ev_off = _FakeEV(muted=False, scalar=0.05)
+_al2 = _mk_cfg(align=False, ref=0.2)
+_eng_align2 = E.Engine(_al2, log=lambda m: None)
+with _um.patch("engine.AudioUtilities.GetAllDevices",
+               return_value=[type("O", (), {"FriendlyName": "耳机",
+                                            "id": "x",
+                                            "state": type("S", (), {"value": 1})(),
+                                            "EndpointVolume": _ev_off})()]):
+    _eng_align2._align_output_volume(type("O", (), {"name": "耳机", "id": "x"})(),
+                                     type("O", (), {"name": "CABLE",
+                                                    "id": "in"}), _al2.view())
+check("开关关闭时不动端点音量", abs(_ev_off.scalar - 0.05) < 1e-3, _ev_off.scalar)
+
+# 场景 E：配置默认值存在且为 True（DEFAULTS 是 config 模块级变量）
+from config import DEFAULTS as _DEFAULTS  # noqa: E402
+check("DEFAULTS 含 align_output_volume 且默认开",
+      _DEFAULTS.get("align_output_volume", None) is True,
+      _DEFAULTS.get("align_output_volume"))
+
 root.destroy()
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))

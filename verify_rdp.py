@@ -163,7 +163,7 @@ else:
     check("挑的不是虚拟声卡", tgt is None or "cable" not in tgt[1].lower(),
           tgt[1] if tgt else None)
 
-print("== 7. 设备失效 15 次：临时忽略而不清配置偏好（v1.11.1） ==")
+print("== 7. 设备失效 30 次：临时忽略而不清配置偏好（v1.11.1 / v1.14.2） ==")
 p7 = os.path.join(tmp, "dev15.json")
 c7 = Config(path=p7)
 c7.update({"input_device": "CABLE In 16ch", "output_device": "耳机 (USB DAC)",
@@ -213,7 +213,7 @@ while time.time() - t0 < 6.0 and not eng7._avoid_active():
 time.sleep(0.03)
 eng7._run = False
 
-check("15 次同错后进入「临时忽略」", eng7._avoid_active(), (eng7._avoid_in, eng7._avoid_out))
+check("30 次同错后进入「临时忽略」", eng7._avoid_active(), (eng7._avoid_in, eng7._avoid_out))
 check("日志写明保留用户设备偏好", any("保留用户设备偏好" in s for s in logs7), logs7[:3])
 check("输出设备偏好未被清空", (c7.get("output_device") or "") == "耳机 (USB DAC)",
       c7.get("output_device"))
@@ -232,6 +232,27 @@ check("设备清单变化能被识别（插拔/重连）", eng7._avoid_should_cl
 eng7._clear_avoid()
 pick2 = eng7._pick_output(c7.view())
 check("解除忽略后恢复用户原选择", pick2.name == "耳机 (USB DAC)", pick2.name)
+
+# v1.14.2：用户主动切回被忽略的设备 → 立即解除忽略，立刻生效
+eng7._avoid_in = {"name": "CABLE In 16ch", "id": "in-id"}
+eng7._avoid_out = {"name": "耳机 (USB DAC)", "id": "out-id"}
+eng7._avoid_sig = eng7._devices_sig(engine_mod.sc.all_speakers())  # 清单「没变化」
+eng7._avoid_at = time.time() - 5                 # 忽略才 5 秒（未超时）
+check("切回前仍处于忽略状态",
+      eng7._avoid_active() and eng7._avoid_should_clear() is False,
+      (eng7._avoid_in, eng7._avoid_out))
+eng7.retry_device({"name": "耳机 (USB DAC)", "id": "out-id"})
+check("retry_device 解除输出设备忽略",
+      eng7._avoid_out is None, eng7._avoid_out)
+check("retry_device 不影响其它槽位",
+      eng7._avoid_in is not None and eng7._avoid_in["name"] == "CABLE In 16ch",
+      eng7._avoid_in)
+# 忽略超过 10 分钟 → 自动解除
+eng7._avoid_at = time.time() - 601
+check("忽略超过 10 分钟自动解除",
+      eng7._avoid_should_clear() is True,
+      eng7._avoid_should_clear())
+eng7._clear_avoid()
 # 设备全空时（音频服务停了）必须直接报错而不是递归
 engine_mod.sc.all_speakers = lambda: []
 eng7._clear_avoid()
