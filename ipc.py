@@ -84,16 +84,29 @@ def _resolve_name(name, local=False):
 
 
 def acquire_mutex(name, local=False):
-    """返回是否第一个实例。默认 Global（整机唯一）；local=True 时按会话隔离。"""
+    """返回是否第一个实例。默认 Global（整机唯一）；local=True 时按会话隔离。
+
+    ALREADY_EXISTS 时必须 CloseHandle 掉刚拿到的句柄：留着会把「别人手里的
+    命名对象」引用在本进程上 —— 旧实例被强杀后内核清理 dying process 的句柄
+    表有毫秒~秒级延迟，若我们泄漏一个句柄，对象会一直存活到本进程退出，
+    重试抢锁永远失败（v1.13.0 握手实测踩过）。"""
     name = _resolve_name(name, local)
     ctypes.set_last_error(0)
-    kernel32.CreateMutexW(None, False, name)
+    h = kernel32.CreateMutexW(None, False, name)
     err = ctypes.get_last_error()
+    if err == ERROR_ALREADY_EXISTS:
+        if h:
+            kernel32.CloseHandle(h)
+        return False
     if err == ERROR_ACCESS_DENIED and name.startswith(NS):
         ctypes.set_last_error(0)
-        kernel32.CreateMutexW(None, False, "Local\\" + name[len(NS):])
+        h = kernel32.CreateMutexW(None, False, "Local\\" + name[len(NS):])
         err = ctypes.get_last_error()
-    return err != ERROR_ALREADY_EXISTS
+        if err == ERROR_ALREADY_EXISTS:
+            if h:
+                kernel32.CloseHandle(h)
+            return False
+    return h is not None and err != ERROR_ACCESS_DENIED
 
 
 def create_event(name, local=False):

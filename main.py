@@ -15,6 +15,7 @@ import traceback
 
 import ipc
 import autostart
+import handshake
 import muter as muter_mod          # 先 import：pycaw(comtypes) 必须先于 soundcard
 import session
 import theme
@@ -76,6 +77,20 @@ def cleanup_runtime(keep_days: int = _LOG_KEEP_DAYS) -> int:
         except OSError:
             pass
     return removed
+
+
+def _exit_listener(stop_ev, handle):
+    """等待接管方发来的优雅退出请求（Global\\AudioBalancer_Exit_v3_<本PID>）。
+    用 handshake.k32：那边已显式声明句柄函数的 restype/argtypes，
+    避免 64 位句柄被默认 c_int 截断导致等待永远失效。"""
+    while not stop_ev.is_set():
+        rc = handshake.k32.WaitForSingleObject(handle, 500)
+        if rc == 0:
+            log("收到新实例的接管请求，优雅退出（先还原音量/静音账再交锁）")
+            stop_ev.set()
+            return
+        if rc not in (0, 0x102):     # WAIT_TIMEOUT 之外的异常状态：别空转
+            stop_ev.wait(1.0)
 
 
 def spawn_ui(local_scope=False):
@@ -404,6 +419,9 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                     # 界面读到的是缺项/旧语义，看起来就是「新功能不生效」。
                     # 界面拿这个值和新界面自己的版本比，不一致就提示重启核心。
                     "core_version": VERSION,
+                    # 握手可观测性：哪个 PID / 会话在写这份状态（多实例排障用）
+                    "pid": os.getpid(),
+                    "sid": session.session_id(),
                 })
                 # 内容没变就别写盘：静音时每秒 5 次「建临时文件 + 原子替换」纯属
                 # 折腾磁盘。最长 1 秒兜底写一次，界面判活（>15s 认为核心没了）依旧安全。
@@ -516,12 +534,43 @@ def main():
             "声音与界面仍归本机" % session.describe())
         return
     # independent 模式：核心锁按会话隔离，本机与远程桌面各跑各的
-    local_scope = config.get("session_policy", "local_primary") == "independent"
+    policy_name = config.get("session_policy", "local_primary")
+    local_scope = policy_name == "independent"
     # 供 watch_show_event / control_loop / 退出点读取，避免到处传参
     sys._ab_local_scope = local_scope
-    if not ipc.acquire_mutex(ipc.MUTEX_CORE, local=local_scope):
+
+    # ---- 版本握手（v1.13.0）：抢锁之前先处理同名的旧实例 ----
+    # 升级共存（H1）：旧核心可能在远程桌面持 Global 锁；独立模式下的跨会话
+    # 旧核心也可能跟本机抢 CABLE。规则见 handshake.py 模块注释。
+    act, handshake_killed = handshake.takeover(handshake.parse_version(VERSION),
+                                               session.session_id(), policy_name,
+                                               os.path.basename(sys.executable), log)
+    if act == "abort":
+        log("本机优先/接管失败：存在结束不掉的同类实例，本次启动放弃")
+        return
+    if act == "yield":
+        # 运行中的是更新版本（降级启动）：唤醒它的界面后退出
+        ipc.set_event(ipc.EV_SHOW_UI, local=local_scope)
+        return
+
+    # 抢锁。刚强杀过旧实例时，内核清理 dying process 句柄表有毫秒~秒级延迟，
+    # 立刻抢锁会撞 ERROR_ALREADY_EXISTS 假象 —— 最多重试 8 秒。
+    # 没杀过东西（同版本唤醒/快速双击）则单次抢锁，失败立即走唤醒，保持跟手。
+    if handshake_killed:
+        got = False
+        for _ in range(16):
+            if ipc.acquire_mutex(ipc.MUTEX_CORE, local=local_scope):
+                got = True
+                break
+            time.sleep(0.5)
+        if not got:
+            log("握手已结束旧实例，但互斥量 8 秒内仍被占：唤出其界面，本实例退出")
+            ipc.set_event(ipc.EV_SHOW_UI, local=local_scope)
+            return
+    elif not ipc.acquire_mutex(ipc.MUTEX_CORE, local=local_scope):
         # 已有核心进程：叫它把界面拉出来，绝不再起一个引擎/托盘
         # independent 模式远程会话里再点开，唤醒的是本会话的界面（local 事件）
+        log("互斥量被占（握手后仍有同版本核心在运行）：唤出其界面，本实例退出")
         ipc.set_event(ipc.EV_SHOW_UI, local=local_scope)
         return
 
@@ -545,6 +594,16 @@ def main():
                            args=(config, engine, muter, guard, stop, icon), daemon=True)
     ctl.start()
     threading.Thread(target=watchdog, args=(guard, stop), daemon=True).start()
+
+    # 优雅退出监听：新实例接管时通过 Global\\AudioBalancer_Exit_v3_<pid> 请求
+    # 本核心让位 —— 收到后走正常退出路径（音量/静音账先还原，再交锁）。
+    try:
+        _exit_h, _exit_name = handshake.open_own_exit_event()
+        if _exit_h:
+            threading.Thread(target=_exit_listener, args=(stop, _exit_h),
+                             daemon=True).start()
+    except Exception:
+        log("创建接管退出事件失败（不影响其他功能）：\n" + traceback.format_exc())
 
     ensure_com()
     set_phase("engine.start")
