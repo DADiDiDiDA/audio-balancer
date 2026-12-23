@@ -116,6 +116,25 @@ def blocked(takeover=False):
     return is_remote() or console_detached()
 
 
+def in_remote_like():
+    """当前是否存在「不是本机」的会话特征：远程桌面会话，或本机会话被挤掉。
+
+    注意与 blocked() 的区别：blocked() 还受「用户是否显式接管」影响；
+    这里只要「不属于本机活跃控制台」就为 True，用于 local_primary 策略下
+    「这个会话不该主导」的判定（跟用户是否想接管无关）。
+    """
+    return is_remote() or console_detached()
+
+
+def should_yield(local_primary=True):
+    """local_primary 策略下，当前会话是否应该「退出/不主导」。
+
+    local_primary=False（independent 模式）→ 永不退出（各自独立）。
+    local_primary=True 且当前不在本机活跃控制台 → 退出，把声音交给本机。
+    """
+    return bool(local_primary) and in_remote_like()
+
+
 def describe():
     """写日志用的一句话。"""
     if is_remote():

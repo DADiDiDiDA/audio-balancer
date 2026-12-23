@@ -104,10 +104,16 @@ DEFAULTS = {
     # 自动接管：Windows 里换默认输出设备时，把它当作新的输出设备，
     # 再把系统默认改回虚拟声卡
     "auto_follow_default": True,
-    # 远程桌面（RDP）会话里是否也接管声音。默认 False = 不接管：
-    # 在远程桌面里完全不处理声音、也不改系统默认输出，声音原样走对面设备；
-    # 只有用户显式打开才像本机一样处理（会要求把默认输出改成 CABLE）。
-    "rdp_takeover": False,
+    # 远程桌面（RDP）会话策略。
+    #   "local_primary"（默认）：整机只允许本机（控制台会话）真正接管声音。
+    #       在远程桌面里启动程序会直接退出（日志说明原因），避免远程会话抢走
+    #       全局互斥量、把 UI 拉到远程桌面去、还让本机音频失去接管 ——
+    #       这是「在本机点开界面却跑到远程桌面、本机没声音」的根治方案。
+    #   "independent"：本机会话与远程桌面会话各自独立跑一套（互不干扰），
+    #       互斥量按会话隔离，谁在哪个会话点开界面就在哪个会话显示。
+    # 老配置里的 rdp_takeover 键被废弃（见 _OBSOLETE_KEYS）：
+    #   打开过「在远程桌面中接管」的旧配置，升级后等价为 independent。
+    "session_policy": "local_primary",
     # 自动静音
     "mute_enabled": True,
     # 列表里的程序在后台（最小化 / 挂机）时静音它自己 —— 默认开
@@ -186,6 +192,8 @@ DEFAULTS = {
 # 配置就被削平了（用户看到的是「升级后设置全丢」）。
 _OBSOLETE_KEYS = frozenset({
     "mute_others_in_game",     # v1.9 起删除：与「前台音量」互相打架
+    # v1.11 起用 session_policy 取代：打开过它 = 想要远程桌面也接管 = independent
+    "rdp_takeover",
 })
 
 
@@ -265,6 +273,17 @@ def _norm_effect_map(value):
         if name and v in valid:
             out[name] = v
     return out
+
+
+# 会话策略的合法取值。老配置的 rdp_takeover=True → 等价 independent。
+SESSION_POLICIES = ("local_primary", "independent")
+
+
+def session_policy_value(value):
+    """把磁盘上的 session_policy 规整成合法取值；非法则回默认（本机优先）。"""
+    if isinstance(value, str) and value in SESSION_POLICIES:
+        return value
+    return DEFAULTS["session_policy"]
 
 
 def _coerce(default, value):
@@ -424,8 +443,28 @@ class Config:
             if isinstance(data, dict):
                 self.load_error = None
                 with self._lock:
+                    # 老配置升级：打开过「在远程桌面中接管」(rdp_takeover=True) 的用户
+                    # 升级后默认就是「独立模式」——否则新默认「本机优先」会突然剥夺他们
+                    # 在远程桌面里接管声音的能力（行为突变比 bug 更让人困惑）。
+                    if data.get("rdp_takeover") is True and "session_policy" not in data:
+                        self._data["session_policy"] = "independent"
+                        self._dirty_keys.add("session_policy")
+                        self._forced.add("session_policy")
                     for k, v in data.items():
                         if k not in DEFAULTS:
+                            continue
+                        if k == "session_policy":
+                            # 合法取值校验走专门函数（字符串枚举型，_coerce 只能查类型）
+                            raw = v
+                            v = session_policy_value(v)
+                            if v != raw:
+                                self.load_error = ("配置项 session_policy 非法（%r），"
+                                                   "已改用默认值" % str(raw)[:40])
+                                self._dirty_keys.add(k)
+                                self._forced.add(k)
+                            if self._data.get(k) != v:
+                                self._data[k] = v
+                                changed = True
                             continue
                         if k in self._dirty_keys:
                             # 本进程有还没落盘的改动：以内存为准。

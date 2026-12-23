@@ -430,9 +430,11 @@ def match_device(devices, name, dev_id="", allow_partial=True):
 
 
 class Engine:
-    def __init__(self, config, on_status=None):
+    def __init__(self, config, on_status=None, log=None):
         self.config = config
         self.on_status = on_status
+        # 日志回调：main 把核心进程的 log 接进来，引擎内部也能留下诊断线索
+        self.log = log or (lambda msg: None)
         self._run = False
         # 本次会话是靠「名字 / 端点 ID / 名字子串」哪种方式认出来的（见 match_device）
         self._in_how = ""
@@ -634,14 +636,17 @@ class Engine:
                 pass
 
     def _rdp_blocked(self, cfg=None):
-        """远程桌面场景 + 用户没开「在远程桌面中接管」→ 不碰声音。
+        """远程桌面场景是否「不接管声音」。
 
-        「不碰」是字面意思：不打开采集/播放设备、不处理、也不改系统默认输出。
-        这样 RDP 里的声音会原样走对面设备；用户把开关打开后才像本机一样接管。
         cfg 可以传配置快照，也可以不传（直接读当前配置，省一次拷贝）。
+        v1.11 起由 session_policy 决定：
+          * local_primary（默认）：在远程桌面里不碰声音 —— 不打开采集/播放
+            设备、不处理、不改系统默认输出，声音原样走对面设备，留给本机接管；
+          * independent：远程桌面里也像本机一样接管。
         """
         cfg = cfg if cfg is not None else self.config
-        return session.blocked(bool(cfg.get("rdp_takeover", False)))
+        independent = cfg.get("session_policy", "local_primary") == "independent"
+        return session.blocked(independent)
 
     def _set_pause(self, reason):
         """暂停状态只发布一次，避免每秒刷一遍状态文件。"""
@@ -655,6 +660,8 @@ class Engine:
     def _supervise(self):
         ensure_com()
         backoff = 1.0
+        same_err_streak = 0       # 同一错误连续出现次数：避免永久卡在坏设备上重试
+        last_err_key = None
         while self._run:
             if self._rdp_blocked():
                 self._set_pause("rdp")
@@ -679,9 +686,35 @@ class Engine:
             except Exception as exc:
                 if not self._run:
                     break
+                err_key = str(exc).splitlines()[0][:40]
+                if err_key == last_err_key:
+                    same_err_streak += 1
+                else:
+                    same_err_streak = 1
+                    last_err_key = err_key
                 self._publish(running=False,
                               error="音频链路中断：%s（%.0f 秒后重连）"
                               % (str(exc).splitlines()[0][:70], backoff))
+                # 设备失效（0x8889000a AUDCLNT_E_DEVICE_INVALIDATED、拔插、
+                # RDP 重置端点）是「当前设备再也不可用」的永久性错误：一直重试
+                # 同一对设备只会无限失败。连错 15 次（约 10 秒档坚持 2 分钟）后
+                # 清掉「记住的设备」，让 _pick_input/_pick_output 重新挑设备，
+                # 而不是永远卡在用户选中的那个坏端点上。
+                if same_err_streak >= 15 and backoff >= 10.0:
+                    self.log("同一设备错误反复出现 %d 次，重新挑选可行的音频设备"
+                             % same_err_streak)
+                    try:
+                        self.config.update({"input_device": "",
+                                            "output_device": "",
+                                            "input_device_id": "",
+                                            "output_device_id": ""})
+                    except Exception:
+                        pass
+                    # 清掉选择记录，让 _pick 走兜底挑健康设备
+                    self._in_how = ""
+                    self._out_how = ""
+                    same_err_streak = 0
+                    backoff = 2.0       # 换设备后尽快重试一次
                 self._wake.wait(backoff)
                 self._wake.clear()
                 backoff = min(backoff * 2, 10.0)

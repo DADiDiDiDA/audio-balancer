@@ -579,7 +579,7 @@ class MainWindow(QWidget):
         if err:
             color, text = p.danger, "链路中断"
         elif paused == "rdp":
-            color, text = p.warning, "远程桌面 · 已暂停"
+            color, text = p.warning, "远程桌面 · 已暂停（声音归本机）"
         elif not running:
             color, text = p.danger, "未运行"
         else:

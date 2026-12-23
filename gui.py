@@ -1441,14 +1441,15 @@ class AppWindow:
                "系统里把默认输出点成耳机时，自动把它设为输出设备，再把系统默认改回虚拟声卡。",
                9, pal["sub"], width=w - 48, anchor="nw")
         p.divider(x + 22, ty + 70, w - 44)
-        p.text(x + 22, ty + 88, "在远程桌面中接管", 11, bold=True)
-        p.help(x + 22 + ui_kit.text_width("在远程桌面中接管", 11, True) + 12, ty + 88,
-               "关掉（默认）：远程桌面会话里本程序完全不碰声音——不处理响度、不改默认输出，"
-               "声音直接送到对面的设备；打开：远程桌面里也像本机一样接管（需要把默认输出改成 CABLE）。")
+        p.text(x + 22, ty + 88, "远程桌面：本机优先", 11, bold=True)
+        p.help(x + 22 + ui_kit.text_width("远程桌面：本机优先", 11, True) + 12, ty + 88,
+               "本机优先（默认）：远程桌面里启动程序会退出，界面与声音只归本机；"
+               "独立运行：本机与远程桌面各跑一套、互不干扰。")
         p.toggle(x + w - 24 - 46, ty + 82,
-                 lambda: bool(cfg.get("rdp_takeover", False)), self._on_rdp)
+                 lambda: cfg.get("session_policy", "local_primary") == "independent",
+                 self._on_rdp)
         p.text(x + 22, ty + 110,
-               "关闭时远程桌面里不处理声音、也不改系统默认输出。",
+               "本机优先时远程桌面不处理声音、也不改系统默认输出。",
                9, pal["sub"], width=w - 48, anchor="nw")
         self.m_default = p.text(x + 22, ty + 140, "系统默认输出：—", 9, pal["dim"])
 
@@ -2002,9 +2003,11 @@ class AppWindow:
         self._set("auto_follow_default", bool(v))
 
     def _on_rdp(self, v):
-        self._set("rdp_takeover", bool(v))
-        self._set_foot("远程桌面中也会接管声音" if v else
-                       "远程桌面中不再接管声音（声音原样走对面设备）",
+        # v1.11 起：开关 = 「独立运行」与否（双向切换本机优先 / 独立运行）
+        self._set("session_policy",
+                  "independent" if bool(v) else "local_primary")
+        self._set_foot("远程桌面独立运行（各会话一套）" if v else
+                       "本机优先（远程桌面里程序退出，声音归本机）",
                        self.pal["sub"], hold=3.0)
 
     def _on_winvol(self, v):

@@ -24,7 +24,12 @@ STATUS_PATH = os.path.join(config_dir(), STATUS_NAME)
 # 用 Global\ 而非 Local\：Local 内核对象按会话隔离，远程桌面会另开一个会话，
 # 导致每个会话各起一个核心进程、抢同一个 CABLE 设备（表现：报「找不到 CABLE」
 # 但声音又正常，日志里出现两套心跳）。Global 让整机只有一个实例。
+# 例外：independent 模式下故意用会话级锁（Local\）——本机与远程桌面各自独立
+# 跑一套，互相看不到、也不抢设备（这是用户显式选择的「两边独立」语义）。
 NS = "Global\\"
+
+# 互斥量/事件名到作用域的映射：默认整机一把（local_primary 需要它来保证
+# 「远程桌面抢不到锁」）；independent 模式把它们换成会话级。
 MUTEX_CORE = NS + "AudioBalancer_v2"
 MUTEX_UI = NS + "AudioBalancer_UI_v2"
 EV_SHOW_UI = NS + "AudioBalancer_ShowUI_v2"
@@ -48,8 +53,22 @@ kernel32.CreateEventW.restype = ctypes.c_void_p
 kernel32.OpenEventW.restype = ctypes.c_void_p
 
 
-def acquire_mutex(name):
-    """返回是否第一个实例。Global 无权限时回退 Local（按会话隔离，聊胜于无）。"""
+def _resolve_name(name, local=False):
+    """按需把 Global\\ 对象解析成会话级（Local\\）。
+
+    local=False（默认，整机一把）：原样返回；
+    local=True（independent 模式）：凡是已知的全局对象名一律换成 Local\，
+    这样本机与远程桌面各自独立，互不干扰。未知名字（其它模块自定义的事件）
+    也按同样规则换，保证「同一份名字在两种模式下语义一致」。
+    """
+    if local and name.startswith(NS):
+        return "Local\\" + name[len(NS):]
+    return name
+
+
+def acquire_mutex(name, local=False):
+    """返回是否第一个实例。默认 Global（整机唯一）；local=True 时按会话隔离。"""
+    name = _resolve_name(name, local)
     ctypes.set_last_error(0)
     kernel32.CreateMutexW(None, False, name)
     err = ctypes.get_last_error()
@@ -60,7 +79,8 @@ def acquire_mutex(name):
     return err != ERROR_ALREADY_EXISTS
 
 
-def create_event(name):
+def create_event(name, local=False):
+    name = _resolve_name(name, local)
     h = kernel32.CreateEventW(None, False, False, name)
     if not h and name.startswith(NS):
         # Global 事件无权限时回退 Local（同会话内仍可用）
@@ -68,7 +88,8 @@ def create_event(name):
     return h
 
 
-def set_event(name):
+def set_event(name, local=False):
+    name = _resolve_name(name, local)
     h = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, name)
     if not h and name.startswith(NS):
         h = kernel32.OpenEventW(EVENT_MODIFY_STATE, False,

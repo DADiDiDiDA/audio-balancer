@@ -1707,13 +1707,17 @@ class DevicePage(Page):
                  "系统里把默认输出点成耳机时，自动把它设为输出设备，再把系统默认改回虚拟声卡。",
                  self.tg_follow)
 
-        self.tg_rdp = ToggleSwitch(_b(self.cfg.get("rdp_takeover", False)))
-        self.tg_rdp.toggled.connect(lambda v: self._set("rdp_takeover", bool(v)))
+        self.tg_rdp = SegmentedControl(
+            [("local_primary", "本机优先"),
+             ("independent", "独立运行")],
+            current=self.cfg.get("session_policy", "local_primary"))
+        self.tg_rdp.changed.connect(self._on_session_policy)
         self.default_lbl = _lbl("系统默认输出：—", 11, "text_muted")
-        # 附在接管卡内部：说明「现在系统默认指到哪」，和这组开关是一件事。
+        # 附在接管卡内部：说明「现在系统默认指到哪」，和这组策略是一件事。
         # 原来单独一行悬在两张卡之间，看着像没归属的碎片。
-        self.row("cloud", "在远程桌面中接管",
-                 "关闭（默认）：远程桌面里不处理声音、不改默认输出；打开：也像本机一样接管。",
+        self.row("cloud", "远程桌面会话策略",
+                 "本机优先：远程桌面里启动程序会退出，界面与声音只归本机（默认）；"
+                 "独立运行：本机与远程桌面各跑一套、互不干扰。",
                  self.tg_rdp, content=self.default_lbl)
 
         # 系统音量
@@ -1742,6 +1746,21 @@ class DevicePage(Page):
         self.add(_two(row_ref, row_max))
 
     # ---------- 回调 ----------
+    def _on_session_policy(self, key: str):
+        # 切换会话策略：落盘并让核心进程立刻感知（核心监视配置热重载）
+        if key not in ("local_primary", "independent"):
+            return
+        self._set("session_policy", key)
+        try:
+            import session
+            import sys
+            if key == "local_primary" and session.in_remote_like():
+                self.host.notify(
+                    "已切换为本机优先：本会话（远程桌面）将在程序重启后不再显示界面",
+                    ok=False)
+        except Exception:
+            pass
+
     def _on_block(self, v: float):
         self._set("block_ms", int(round(float(v))))
         self._update_latency()
@@ -1842,7 +1861,7 @@ class DevicePage(Page):
             self.cb_out.set_value(str(self.cfg.get("output_device", "") or ""))
             self.st_block.setFValue(_f(self.cfg.get("block_ms"), 15))
             self.tg_follow.setChecked(_b(self.cfg.get("auto_follow_default", True)))
-            self.tg_rdp.setChecked(_b(self.cfg.get("rdp_takeover", False)))
+            self.tg_rdp.set_value(self.cfg.get("session_policy", "local_primary"))
             self.tg_winvol.setChecked(_b(self.cfg.get("use_windows_volume", True)))
             self.st_ref.setFValue(_f(self.cfg.get("winvol_ref"), 0.20) * 100)
             self.st_max.setFValue(_f(self.cfg.get("winvol_max_db"), 10.0))

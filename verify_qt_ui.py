@@ -201,6 +201,16 @@ def main():
     check("换设备清掉端点 ID", cfg.get("output_device_id") == "",
           cfg.get("output_device_id"))
 
+    # 会话策略选择器（v1.11.0）：默认本机优先；切独立运行写配置并回切
+    check("设备页会话策略默认本机优先",
+          dev.tg_rdp.value() == "local_primary", dev.tg_rdp.value())
+    dev._on_session_policy("independent")
+    check("切独立运行写入 session_policy",
+          cfg.get("session_policy") == "independent", cfg.get("session_policy"))
+    dev._on_session_policy("local_primary")
+    check("切回本机优先写入 session_policy",
+          cfg.get("session_policy") == "local_primary", cfg.get("session_policy"))
+
     print("\n== 6) 关于页：主题 / 皮肤 ==")
     about = win.page_about
     about._on_mode("dark")

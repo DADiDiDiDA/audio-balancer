@@ -78,13 +78,18 @@ def cleanup_runtime(keep_days: int = _LOG_KEEP_DAYS) -> int:
     return removed
 
 
-def spawn_ui():
-    """拉起（或唤出）界面进程。核心进程永远不自己建窗口。"""
+def spawn_ui(local_scope=False):
+    """拉起（或唤出）界面进程。核心进程永远不自己建窗口。
+
+    local_scope：independent 模式下 UI 事件是会话级的，界面开在发起方的会话。
+    """
     try:
         if getattr(sys, "frozen", False):
             args = [sys.executable, "--ui"]
         else:
             args = [sys.executable, os.path.join(app_dir(), "main.py"), "--ui"]
+        if local_scope:
+            args.append("--local")
         subprocess.Popen(args, close_fds=True)
     except Exception:
         log("启动界面失败：\n" + traceback.format_exc())
@@ -145,7 +150,11 @@ def build_tray(config, stop):
         config.set("mute_enabled", not config.get("mute_enabled", True))
 
     def toggle_rdp(_icon, _item):
-        config.set("rdp_takeover", not config.get("rdp_takeover", False))
+        # v1.11 起用 session_policy 取代 rdp_takeover：托盘切换 = 在
+        # 「本机优先（local_primary）」↔「两边独立（independent）」之间切换
+        cur = config.get("session_policy", "local_primary")
+        config.set("session_policy",
+                   "independent" if cur == "local_primary" else "local_primary")
 
     def quit_app(_icon, _item):
         ipc.set_event(ipc.EV_UI_QUIT)
@@ -158,8 +167,8 @@ def build_tray(config, stop):
                  checked=lambda i: bool(config.get("enabled", True))),
         MenuItem("自动静音", toggle_mute,
                  checked=lambda i: bool(config.get("mute_enabled", True))),
-        MenuItem("远程桌面中也接管", toggle_rdp,
-                 checked=lambda i: bool(config.get("rdp_takeover", False))),
+        MenuItem("远程桌面：独立运行", toggle_rdp,
+                 checked=lambda i: bool(config.get("session_policy") == "independent")),
         Menu.SEPARATOR,
         MenuItem("退出", quit_app),
     )
@@ -170,7 +179,9 @@ def build_tray(config, stop):
 
 def watch_show_event(stop):
     """双击 exe / 托盘打开：核心已存在时拉起界面。"""
-    h = ipc.create_event(ipc.EV_SHOW_UI)
+    # 事件作用域跟着会话策略走：main() 启动时已把 local_scope 存到模块变量
+    local_scope = getattr(sys, "_ab_local_scope", False)
+    h = ipc.create_event(ipc.EV_SHOW_UI, local=local_scope)
     if not h:
         # 句柄创建失败时 WaitForSingleObject(0, ...) 会立刻返回 WAIT_FAILED，
         # 这个循环会变成 100% 占一个核的空转，日志里还什么线索都没有
@@ -180,7 +191,7 @@ def watch_show_event(stop):
     while not stop.is_set():
         rc = k32.WaitForSingleObject(h, 200)
         if rc == 0:
-            spawn_ui()
+            spawn_ui(local_scope)
         elif rc != 0x102:      # WAIT_TIMEOUT 之外的异常状态：别空转
             stop.wait(1.0)
 
@@ -218,12 +229,15 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
     except Exception:
         mtime = 0.0
     keys = ("input_device", "output_device", "block_ms", "use_windows_volume",
-            "downmix", "rdp_takeover")
+            "downmix", "session_policy")
     labels = {"input_device": "监听输入", "output_device": "输出设备",
               "block_ms": "缓冲", "use_windows_volume": "系统音量",
-              "downmix": "多声道下混", "rdp_takeover": "远程桌面接管"}
-    rescan_evt = ipc.create_event(ipc.EV_RESCAN)     # 界面点「重新扫描」用
-    reload_evt = ipc.create_event(ipc.EV_RELOAD)     # 界面换了设备/缓冲，要求立刻重连
+              "downmix": "多声道下混", "session_policy": "远程桌面会话策略"}
+    # 事件作用域跟着会话策略走：independent 用会话级，避免远程桌面点开界面
+    # 把本机的界面也唤醒（「本机点开却跑到远程」的另一个出口）。
+    local_scope = config.get("session_policy", "local_primary") == "independent"
+    rescan_evt = ipc.create_event(ipc.EV_RESCAN, local=local_scope)   # 界面点「重新扫描」用
+    reload_evt = ipc.create_event(ipc.EV_RELOAD, local=local_scope)   # 界面换了设备/缓冲，要求立刻重连
     k32 = ctypes.windll.kernel32
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
     k32.WaitForSingleObject.restype = ctypes.c_uint
@@ -236,8 +250,8 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                     last_guard = now
                     set_phase("guard.tick")
                     guard.tick()
-            # 远程桌面场景（默认）：自动静音也要停手，并把之前压的音量还回去
-            if session.blocked(bool(config.get("rdp_takeover", False))):
+            # 远程桌面场景（默认 local_primary 本机优先）：自动静音停手、还音量
+            if session.blocked(config.get("session_policy", "local_primary") == "independent"):
                 if not rdp_restored:
                     rdp_restored = True
                     try:
@@ -494,18 +508,29 @@ def main():
         autostart.repair()
     except Exception:
         pass
-    if not ipc.acquire_mutex(ipc.MUTEX_CORE):
+    # local_primary（默认）：远程桌面/被挤掉的控制台里启动 → 退出，
+    # 把声音和界面都留给本机。绝不抢全局互斥量 —— 那是「本机点开界面却
+    # 跑到远程桌面、本机没声音」的根因。
+    if session.should_yield(config.get("session_policy", "local_primary") == "local_primary"):
+        log("本机优先模式：当前会话不是本机活动控制台（%s），程序退出，"
+            "声音与界面仍归本机" % session.describe())
+        return
+    # independent 模式：核心锁按会话隔离，本机与远程桌面各跑各的
+    local_scope = config.get("session_policy", "local_primary") == "independent"
+    # 供 watch_show_event / control_loop / 退出点读取，避免到处传参
+    sys._ab_local_scope = local_scope
+    if not ipc.acquire_mutex(ipc.MUTEX_CORE, local=local_scope):
         # 已有核心进程：叫它把界面拉出来，绝不再起一个引擎/托盘
-        if session.blocked(bool(config.get("rdp_takeover", False))):
-            # 远程桌面里默认不接管：不去别人（本机控制台）的会话里弹窗口
-            log("远程桌面场景：已有实例在运行，本会话按设置不接管（退出）")
-        else:
-            ipc.set_event(ipc.EV_SHOW_UI)
+        # independent 模式远程会话里再点开，唤醒的是本会话的界面（local 事件）
+        ipc.set_event(ipc.EV_SHOW_UI, local=local_scope)
         return
 
     log("===== 核心启动 =====")
     log("运行在%s" % session.describe())
-    engine = Engine(config)
+    log("会话策略：%s（本机优先 / 独立运行）"
+        % ("本机优先（远程桌面退出）" if config.get("session_policy", "local_primary") == "local_primary"
+           else "独立运行（各会话一套）"))
+    engine = Engine(config, log=log)
     muter = Muter(config)
     # 前台程序绑定的音效：引擎每块都问一次当前前台（自动静音模块一直在更新）
     engine.set_foreground_getter(lambda: muter.foreground)
@@ -528,7 +553,7 @@ def main():
 
     # 双击 exe 默认把界面带出来；开机自启（--minimized）只跑核心
     if "--minimized" not in sys.argv and not config.get("start_minimized", False):
-        spawn_ui()
+        spawn_ui(local_scope)
 
     try:
         # 启动时先清一遍旧日志/残留，之后每 24 小时清一次：
@@ -549,7 +574,7 @@ def main():
             stop.wait(0.5)
     finally:
         log("===== 核心退出 =====")
-        ipc.set_event(ipc.EV_UI_QUIT)
+        ipc.set_event(ipc.EV_UI_QUIT, local=bool(getattr(sys, "_ab_local_scope", False)))
         stop.set()
         try:
             ctl.join(timeout=3.0)       # 等控制线程把音量还回去再退出

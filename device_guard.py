@@ -197,9 +197,15 @@ class DeviceGuard:
 
     # ---------- 核心 ----------
     def _rdp_blocked(self):
-        """远程桌面里不接管（用户没打开「在远程桌面中接管」时）。"""
+        """远程桌面里不接管（独立模式独立接管，本机优先模式不接管）。
+
+        v1.11 起策略语义：
+          * local_primary（默认）→ 远程桌面/被挤掉的控制台不接管，交还默认输出；
+          * independent → 远程桌面里也正常接管（等价旧的「打开在远程桌面中接管」）。
+        """
         try:
-            return session.blocked(bool(self.config.get("rdp_takeover", False)))
+            independent = self.config.get("session_policy", "local_primary") == "independent"
+            return session.blocked(independent)
         except Exception:
             return False
 

@@ -562,7 +562,8 @@ check("旧进程落盘保留新版写的新键", _d9.get("brand_new_key") == 42
       and isinstance(_d9.get("nested_new"), dict), sorted(_d9))
 check("旧进程落盘仍清理历史废弃键", "mute_others_in_game" not in _d9, sorted(_d9))
 check("自己认识的键正常落盘", _d9.get("target_lufs") == -21.0, _d9.get("target_lufs"))
-check("废弃键清单是显式白名单", CFG._OBSOLETE_KEYS == frozenset({"mute_others_in_game"}),
+check("废弃键清单是显式白名单",
+      CFG._OBSOLETE_KEYS == frozenset({"mute_others_in_game", "rdp_takeover"}),
       CFG._OBSOLETE_KEYS)
 
 # (B) 配置目录探测：核心与界面几乎同时启动，共用一个 ".write_test" 时
@@ -688,6 +689,31 @@ try:
 except ValueError:
     _strict_ok2 = False
 check("清理后仍是严格 JSON", _strict_ok2, dB)
+
+print("== 29) 会话策略 session_policy（v1.11.0） ==")
+# 默认值
+check("DEFAULTS 默认 local_primary", _DEFAULTS.get("session_policy") == "local_primary")
+# 老配置 rdp_takeover=True → 升级为 independent 并落盘
+pS = os.path.join(tempfile.mkdtemp(prefix="ab_pol_"), "config.json")
+with open(pS, "w", encoding="utf-8") as _f:
+    json.dump({"rdp_takeover": True}, _f)
+cS = Config(pS)
+check("老 rdp_takeover=True 升级 independent",
+      cS.get("session_policy") == "independent", cS.get("session_policy"))
+cS.save_now()
+dS = json.load(open(pS, encoding="utf-8"))
+check("升级后落盘为 independent", dS.get("session_policy") == "independent", dS)
+check("旧 rdp_takeover 键被废弃清理", "rdp_takeover" not in dS, dS.keys())
+# 非法值回默认
+pS2 = os.path.join(tempfile.mkdtemp(prefix="ab_pol2_"), "config.json")
+with open(pS2, "w", encoding="utf-8") as _f:
+    json.dump({"session_policy": "bogus"}, _f)
+cS2 = Config(pS2)
+check("非法 session_policy 回默认",
+      cS2.get("session_policy") == "local_primary", cS2.get("session_policy"))
+cS2.save_now()
+dS2 = json.load(open(pS2, encoding="utf-8"))
+check("回默认后落盘为 local_primary", dS2.get("session_policy") == "local_primary", dS2)
 
 print()
 print(f"通过 {PASS} · 失败 {FAIL}")

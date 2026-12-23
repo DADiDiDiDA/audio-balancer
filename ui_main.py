@@ -13,9 +13,29 @@ import ipc
 import theme
 
 
-def _bring_existing_ui():
-    """已有 UI 实例时把它叫到前台（通过命名事件让它自己 lift）。"""
-    ipc.set_event(ipc.EV_UI_SHOW)
+def _bring_existing_ui(local=False):
+    """已有 UI 实例时把它叫到前台（通过命名事件让它自己 lift）。
+
+    local：independent 模式下 UI 事件是会话级的，只会唤醒本会话的界面
+    （否则本机双击会唤醒远程桌面的界面 —— 「本机点开却跑到远程」的出口之一）。
+    """
+    ipc.set_event(ipc.EV_UI_SHOW, local=local)
+
+
+def _get_local_flag():
+    """UI 的事件/锁作用域：independent 模式下按会话隔离。
+
+    判定顺序：--local 参数（核心拉起的、明确指定会话级）优先；否则看配置
+    ——独立模式下即使没带 --local（比如用户直接手动跑 --ui），也必须用
+    会话级事件，否则还是会跨会话唤醒界面（「本机点开却跑到远程」的出口）。
+    """
+    if "--local" in sys.argv:
+        return True
+    try:
+        from config import Config
+        return Config().get("session_policy", "local_primary") == "independent"
+    except Exception:
+        return False
 
 
 class StatusEngine:
@@ -133,10 +153,10 @@ def _watch_status(status_engine, muter, guard, config, cmds):
         time.sleep(0.25)
 
 
-def _watch_events(cmds):
+def _watch_events(cmds, local=False):
     import ctypes
-    show = ipc.create_event(ipc.EV_UI_SHOW)
-    quit_ev = ipc.create_event(ipc.EV_UI_QUIT)
+    show = ipc.create_event(ipc.EV_UI_SHOW, local=local)
+    quit_ev = ipc.create_event(ipc.EV_UI_QUIT, local=local)
     if not show and not quit_ev:
         # 句柄建不出来时 WaitForSingleObject(0) 每次都立刻失败 —— 这个循环会
         # 100% 占满一个核，而且托盘「打开主界面」完全没反应。退出还有
@@ -203,8 +223,26 @@ def _run_qt():
 
 
 def run_ui():
-    if not ipc.acquire_mutex(ipc.MUTEX_UI):
-        _bring_existing_ui()
+    # 独立模式：UI 也按会话隔离；否则整机一把 UI 锁（默认）
+    from config import Config
+    cfg = Config()
+    local_flag = _get_local_flag()
+    # 本机优先策略下，远程桌面会话里点开的 UI 直接退出：界面永远只开在本机
+    try:
+        import session
+        policy = cfg.get("session_policy", "local_primary")
+        if (policy == "local_primary"
+                and session.in_remote_like()
+                and not local_flag):
+            # 带 --local 强制允许：independent 模式下核心用 local 事件拉起的 UI
+            # 走这里时 policy=independent，不会进来；这里是防御性的兜底。
+            import sys as _s
+            _s.stderr.write("音频均衡器：本机优先模式下远程桌面不显示界面\n")
+            return
+    except Exception:
+        pass
+    if not ipc.acquire_mutex(ipc.MUTEX_UI, local=local_flag):
+        _bring_existing_ui(local=local_flag)
         return
     # 默认 Qt 界面；TK_UI=1 退回旧的 Tk 界面（出问题时的应急开关）
     if os.environ.get("TK_UI", "") != "1":
@@ -257,7 +295,7 @@ def run_ui():
 
     threading.Thread(target=_watch_status,
                      args=(engine, muter, guard, config, cmds), daemon=True).start()
-    threading.Thread(target=_watch_events, args=(cmds,), daemon=True).start()
+    threading.Thread(target=_watch_events, args=(cmds, local_flag), daemon=True).start()
     try:
         root.mainloop()
     finally:
