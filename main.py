@@ -93,21 +93,306 @@ def _exit_listener(stop_ev, handle):
             stop_ev.wait(1.0)
 
 
-def spawn_ui(local_scope=False):
+_PYI_DIRTY_ENV_PREFIXES = ("_PYI_", "_PYINSTALLER_", "_MEIPASS", "_MEI")
+
+# 诊断关注的环境污染前缀（v1.14.5 核心内打印，不再靠外部 psutil 读）
+_DIAG_BAD_PREFIXES = ("_PYI_", "_PYINSTALLER_", "_MEIPASS", "_MEI",
+                      "WORKBUDDY_", "CODEBUDDY_", "SANDBOX_", "LSBOX_",
+                      "WBNET_", "WECOM_", "TENCENT_DOCS_")
+_DIAG_BAD_EXACT = {"PYTHONPATH", "PYTHONHOME", "PYTHONUTF8",
+                   "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE",
+                   "ELECTRON_RUN_AS_NODE", "IN_DOCKER"}
+
+
+def _log_core_env(marker):
+    """把核心进程当前环境的关键事实写进核心日志（v1.14.5 诊断）。
+
+    只记键名与前置判定，不展开全部值（可能含敏感/超长内容）。用排序
+    稳定输出，方便对比两次 spawn 间环境是否被清掉。
+    """
+    try:
+        keys = sorted(os.environ.keys())
+        bad = [k for k in keys
+               if k.startswith(_DIAG_BAD_PREFIXES) or k in _DIAG_BAD_EXACT]
+        log("[%s] 核心环境：键数=%d 污染键=%d 含_PYI=%s 含PYINSTALLER_=%s "
+            "含WORKBUDDY_=%s"
+            % (marker, len(keys), len(bad),
+               any(k.startswith("_PYI_") for k in keys),
+               any(k.startswith("_PYINSTALLER_") for k in keys),
+               any(k.startswith("WORKBUDDY_") for k in keys)))
+        if bad:
+            log("[%s] 核心环境污染键：%s" % (marker, ", ".join(bad[:40])))
+    except Exception:
+        log("[%s] 核心环境打印失败：\n%s" % (marker, traceback.format_exc()))
+
+
+def _clean_pyi_env():
+    """就地清理当前进程 os.environ 中的 PyInstaller 标记变量（v1.14.5）。
+
+    清理目标：_PYI_* / _PYINSTALLER_* / _MEIPASS / _MEI 前缀。这些是 onefile
+    bootloader parent-child 协议的标记；核心自己就是 onefile child，若把它们
+    原样继承给新进程，新 bootloader 会误判协议而秒退。就地清理（del 键）后，
+    后续 ShellExecuteW 经 explorer 启动的新进程继承到的就是干净环境。
+
+    注意：sys._MEIPASS 是 Python 启动时定格的路径属性，不在 os.environ 里，
+    不受本次清理影响。返回被移除的键名列表（供日志与单测断言）。
+    """
+    removed = []
+    for k in list(os.environ.keys()):
+        if k.startswith(_PYI_DIRTY_ENV_PREFIXES):
+            os.environ.pop(k, None)
+            removed.append(k)
+    if removed:
+        log("已就地清理 PyInstaller 标记环境变量：%s" % ", ".join(sorted(removed)))
+    return removed
+
+
+# UI 子进程环境白名单：只保留系统运行必需的最小变量集。
+# 为什么白名单而不是黑名单（v1.14.4）：核心是 WorkBuddy 环境里跑起来的，
+# 环境带几十个 WORKBUDDY_*/CODEBUDDY_*/SANDBOX_* 等无关注入变量；黑名单永远
+# 列不完第三方注入，白名单从根上保证 UI 拿到的是干净系统环境。
+_UI_ENV_ALLOW = {
+    "ALLUSERSPROFILE", "APPDATA", "CommonProgramFiles", "CommonProgramFiles(x86)",
+    "CommonProgramW6432", "COMPUTERNAME", "COMSPEC", "HOMEDRIVE", "HOMEPATH",
+    "LOCALAPPDATA", "LOGONSERVER", "NUMBER_OF_PROCESSORS", "OS",
+    "PATHEXT", "PATH", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "ProgramData", "ProgramFiles",
+    "ProgramFiles(x86)", "ProgramW6432", "PSModulePath", "PUBLIC",
+    "SESSIONNAME", "SystemDrive", "SystemRoot", "TEMP", "TMP", "USERDOMAIN",
+    "USERDOMAIN_ROAMINGPROFILE", "USERNAME", "USERPROFILE", "WINDIR",
+    # UI 是 Qt 图形界面，中文字体/输入法依赖这些
+    "LANG", "LC_ALL",
+}
+
+
+def _ui_log_path(base_name):
+    """UI 子进程的 stdout/stderr 落盘路径。
+
+    优先 app_dir()（exe 旁，便携场景可见）；不可写时回退系统 TEMP。
+    返回 (stdout_path, stderr_path)。
+    """
+    def _candidate(d):
+        try:
+            os.makedirs(d, exist_ok=True)
+            probe = os.path.join(d, ".ui_log_write_test_%d" % os.getpid())
+            with open(probe, "w") as f:
+                f.write("1")
+            os.remove(probe)
+            return True
+        except Exception:
+            return False
+    if _candidate(app_dir()):
+        base = app_dir()
+    else:
+        base = os.environ.get("TEMP", os.path.expanduser("~"))
+    return (os.path.join(base, "ui_stdout.log"),
+            os.path.join(base, "ui_stderr.log"))
+
+
+def _shell_execute_ui(args, local_scope):
+    """用 ShellExecuteW 让 shell（explorer）作为父进程拉起 UI。
+
+    为什么（v1.14.4 双路径诊断结论）：核心是 PyInstaller onefile 的 child
+    进程（bootloader 内层），由它直接 Popen 再 spawn 一个同名 exe，新 bootloader
+    会把它当成 onefile 的 child，误判 parent-child 协议导致 0.2 秒秒退或
+    rc=5 静默失败；探针（普通 python 父进程）spawn 同一条命令却成功。
+    让 explorer/shell 做父进程可绕开「onefile child 再 spawn」这条死路：
+    shell 不是 PyInstaller bootloader，新进程会被当作独立顶层 onefile 启动。
+
+    返回值：成功返回 (0, pid_句柄)，失败返回 (winerror, None)。
+    """
+    try:
+        ctypes.windll.shell32.ShellExecuteW.restype = ctypes.c_void_p
+        ctypes.windll.shell32.ShellExecuteW.argtypes = [
+            ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+            ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+        SW_SHOWNORMAL = 1
+        exe = args[0]
+        params = " ".join('"%s"' % a if " " in a else a for a in args[1:])
+        # lpOperation="open"：用系统默认方式启动，explorer 成为父进程
+        h = ctypes.windll.shell32.ShellExecuteW(
+            None, "open", exe, params or None, app_dir(), SW_SHOWNORMAL)
+        err = ctypes.get_last_error()
+        if h and int(ctypes.c_void_p(h).value) > 32:   # >32 表示成功
+            log("ShellExecuteW 拉起 UI 成功：exe=%s 参数=%s（lastErr=%d）"
+                % (exe, params, err))
+            return (0, h)
+        log("ShellExecuteW 拉起 UI 失败：err=%d lastErr=%d 句柄=%r"
+            % (ctypes.c_void_p(h).value, err, h))
+        return (int(ctypes.c_void_p(h).value) if h else -1, None)
+    except Exception:
+        log("ShellExecuteW 调用异常：\n" + traceback.format_exc())
+        return (-1, None)
+
+
+def _verify_shell_ui(local_scope, attempt):
+    """ShellExecuteW 路径的异步存活校验（无 Popen 对象，只测 UI 互斥量）。
+
+    ShellExecuteW 返回的是实例句柄不是进程句柄，拿不到退出码/PID；用轮询
+    界面互斥量代替：正常情况 UI 应在数秒内持有界面锁。超时则重试一次并留日志，
+    同时记录 _MEI 解压情况（有解压目录 = bootloader 已走到解压阶段，问题在
+    Python 层；无 = bootloader 早期失败）。
+    """
+    if attempt >= 2:
+        return
+    found_mei = []
+    try:
+        import glob as _glob
+        mei_t0 = set(_glob.glob(os.path.join(
+            os.environ.get("TEMP", os.path.expanduser("~")), "_MEI*")))
+        t0 = time.time()
+        while time.time() - t0 < 6.0:
+            if _ui_mutex_held(local_scope):
+                log("ShellExecuteW 路径：UI 互斥量已持有，界面拉起成功")
+                return
+            mei_now = set(_glob.glob(os.path.join(
+                os.environ.get("TEMP", os.path.expanduser("~")), "_MEI*")))
+            for d in mei_now - mei_t0:
+                if d not in found_mei:
+                    found_mei.append(d)
+                    log("ShellExecuteW 路径：检测到 UI 解压目录 %s" % d)
+            time.sleep(0.3)
+        log("ShellExecuteW 路径：6 秒内 UI 互斥量未被持有，%s——重试"
+            % ("有解压痕迹（%s），疑似 Python 层失败" % found_mei if found_mei
+               else "无 _MEI 解压痕迹，疑似 bootloader 早期失败"))
+        spawn_ui(local_scope, _attempt=attempt + 1)
+    except Exception:
+        log("ShellExecuteW 路径校验失败：\n" + traceback.format_exc())
+
+
+def spawn_ui(local_scope=False, _attempt=0):
     """拉起（或唤出）界面进程。核心进程永远不自己建窗口。
 
     local_scope：independent 模式下 UI 事件是会话级的，界面开在发起方的会话。
+    _attempt：内部重试计数（0 或 1），防止校验线程递归重试死循环。
+
+    启动方式（v1.14.4 起主走 shell）：核心是 PyInstaller onefile child，直接
+    Popen 再 spawn 同名 exe 会让新 bootloader 误判 parent-child 协议而秒退/
+    rc=5。改用 ShellExecuteW 让 explorer 做父进程，绕开该限制；ShellExecuteW
+    失败或源码态时回退 Popen（源码态没有 onefile 协议问题，原样继承环境）。
+    两条路径都记录命令行与结果到日志，失败时 stdout/stderr 落盘可查。
     """
     try:
+        # v1.14.5 诊断第 1 步：spawn 前打印核心自身真实环境（键数/污染键），
+        # 不靠外部 psutil——实验已证明外部读取注入的是会话环境而非核心 env。
+        _log_core_env("spawn前")
+        # v1.14.5 诊断第 2 步：就地清掉当前进程的 PyInstaller 标记变量，
+        # 再交 ShellExecuteW 经 explorer 拉起新进程，新 bootloader 继承到的
+        # 是干净环境，不误判 onefile parent-child 协议。
+        removed_pyi = _clean_pyi_env()
         if getattr(sys, "frozen", False):
             args = [sys.executable, "--ui"]
+            base = app_dir()
         else:
             args = [sys.executable, os.path.join(app_dir(), "main.py"), "--ui"]
+            base = app_dir()
         if local_scope:
             args.append("--local")
-        subprocess.Popen(args, close_fds=True)
+        # 打包态优先 ShellExecuteW（shell 做父进程）；失败回退 Popen。
+        # 源码态没有 onefile 协议问题，直接 Popen 原样继承即可。
+        if getattr(sys, "frozen", False):
+            rc, hinst = _shell_execute_ui(args, local_scope)
+            log("托盘/事件路径：ShellExecuteW rc=%s 父进程=explorer（shell）"
+                " 清理PYI键=%s" % (rc, removed_pyi))
+            if rc == 0:
+                # ShellExecuteW 无进程句柄，校验改为轮询界面锁 + 记录解压痕迹
+                threading.Thread(target=_verify_shell_ui,
+                                 args=(local_scope, _attempt),
+                                 daemon=True).start()
+                return
+        env = None
+        if getattr(sys, "frozen", False):
+            # 回退 Popen：白名单重建最小环境，防第三方注入变量干扰 bootloader
+            env = {k: v for k, v in os.environ.items() if k in _UI_ENV_ALLOW}
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        out_path, err_path = _ui_log_path(base)
+        try:
+            out_f = open(out_path, "ab", buffering=0)
+            err_f = open(err_path, "ab", buffering=0)
+        except Exception:
+            out_f = err_f = None
+        p = subprocess.Popen(args, close_fds=True, cwd=base,
+                             stdin=subprocess.DEVNULL,
+                             stdout=out_f or subprocess.DEVNULL,
+                             stderr=err_f or subprocess.DEVNULL,
+                             env=env)
+        p._parent_pid = os.getpid()   # 供校验日志记录「父进程=核心 child PID」
+        log("托盘/事件路径：Popen 回退 PID=%d 命令=%r cwd=%s env键数=%d 父进程=%d"
+            " 清理PYI键=%s"
+            % (p.pid, args, base, len(env or {}), p._parent_pid, removed_pyi))
+        threading.Thread(target=_verify_ui_started,
+                         args=(p, local_scope, _attempt), daemon=True).start()
     except Exception:
         log("启动界面失败：\n" + traceback.format_exc())
+
+
+def _ui_mutex_held(local_scope):
+    """探测界面互斥量是否被占用（只 Open 不创建，避免污染状态）。
+
+    ipc.kernel32 上这里只用 OpenMutexW / CloseHandle，两者都按 Windows 句柄
+    （指针宽）声明 restype/argtypes，避免 64 位句柄截断造成误判。
+    """
+    name = ipc._resolve_name(ipc.MUTEX_UI, local_scope)
+    k32 = ipc.kernel32
+    k32.OpenMutexW.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k32.OpenMutexW(0x00100000, False, name)  # SYNCHRONIZE
+    if h:
+        k32.CloseHandle(h)
+        return True
+    return False
+
+
+def _verify_ui_started(p, local_scope, attempt):
+    """spawn 后的异步存活校验：界面进程没起来就重试一次并留日志。
+
+    正常情况：UI 进程要么拿到界面锁一直在跑（锁被占），要么另有界面在显示、
+    它走「唤出已有界面」正常退出（锁依然被占）。锁空闲却秒退 = 拉起失败。
+    最多重试一次（attempt 0→1），两次都不行只留日志，绝不无限循环。
+    退出时记录 _MEI 解压痕迹与父进程信息，区分 bootloader 早期失败与 Python 层失败。
+    """
+    if attempt >= 2:
+        return
+    try:
+        import glob as _glob
+        mei_t0 = set(_glob.glob(os.path.join(
+            os.environ.get("TEMP", os.path.expanduser("~")), "_MEI*")))
+        time.sleep(3.0)
+        held = _ui_mutex_held(local_scope)
+        mei_now = set(_glob.glob(os.path.join(
+            os.environ.get("TEMP", os.path.expanduser("~")), "_MEI*")))
+        mei_new = list(mei_now - mei_t0)
+        if p.poll() is not None:
+            # 进程已退出：锁被占说明是「唤出已有界面」正常路径，不用管
+            if held:
+                return
+            rc = p.returncode
+            layer = ("有解压痕迹（%s），疑似 Python 层失败" % mei_new
+                     if mei_new else "无 _MEI 解压痕迹，疑似 bootloader 早期失败")
+            log("界面进程 %d 启动后 3 秒内退出且界面锁空闲（rc=%s，%s，父进程=%d）"
+                "——拉起失败，重试" % (p.pid, rc, layer,
+                                   getattr(p, "_parent_pid", 0)))
+            spawn_ui(local_scope, _attempt=attempt + 1)
+            return
+        # 进程仍存活：等它拿到界面锁；5 秒还没拿到说明卡在启动阶段，终止重试
+        if held:
+            return
+        time.sleep(2.0)
+        if _ui_mutex_held(local_scope):
+            return
+        mei_now2 = set(_glob.glob(os.path.join(
+            os.environ.get("TEMP", os.path.expanduser("~")), "_MEI*")))
+        mei_new2 = list(mei_now2 - mei_t0)
+        log("界面进程 %d 存活但启动 5 秒未持有界面锁（%s）——终止并重试"
+            % (p.pid, ("有解压痕迹 %s" % mei_new2 if mei_new2
+                       else "无 _MEI 解压痕迹")))
+        try:
+            p.terminate()
+        except Exception:
+            pass
+        spawn_ui(local_scope, _attempt=attempt + 1)
+    except Exception:
+        log("界面启动校验失败：\n" + traceback.format_exc())
 
 
 def make_icon_image():
