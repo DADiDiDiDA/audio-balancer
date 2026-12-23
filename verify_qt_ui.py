@@ -566,6 +566,40 @@ def main():
     finally:
         _ipc.read_status, _ipc.status_age, win.close = _orig_read, _orig_age, _orig_close
 
+    print("\n== 13) 左上角品牌图标：矢量自绘（不再从 ICO 缩放） ==")
+    import inspect as _insp
+    from ui_qt import qt_win as _qw
+    check("_icon_path 已移除（不再有 ICO 方案）", not hasattr(_qw, "_icon_path"))
+    _src = _insp.getsource(win._update_logo)
+    check("_update_logo 不做位图缩放", "scaled(" not in _src)
+    check("_update_logo 保持矢量自绘", "addRoundedRect" in _src and
+          "QLinearGradient" in _src and "drawRoundedRect" in _src)
+    for _ in range(3):
+        app.processEvents()
+    pm = win.logo.pixmap()
+    if pm is None or pm.isNull():
+        check("图标 pixmap 已生成", False, "logo 无 pixmap")
+    else:
+        check("图标 pixmap 已生成", True)
+        dpr = pm.devicePixelRatio()
+        # 画布物理像素 ≈ 30×DPR；非整数 DPR 下 Qt 的舍入行为随系统缩放而定，
+        # 用 ±3 容差判断（逻辑尺寸 30 的物理像素量级），不卡死具体值
+        check("画布按 DPR 放大（物理像素 ≈ 30×DPR）",
+              dpr >= 1.0 and abs(pm.width() - 30 * dpr) <= 3 and
+              abs(pm.height() - 30 * dpr) <= 3, (pm.width(), pm.height(), dpr))
+        img = pm.toImage()
+        blue = white = 0
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = QColor(img.pixel(x, y))
+                if c.blue() > 90 and c.blue() > c.red() + 40:
+                    blue += 1
+                elif c.red() > 200 and c.green() > 200 and c.blue() > 200:
+                    white += 1
+        total = img.width() * img.height()
+        check("品牌蓝底已绘制（>35% 像素）", blue > total * 0.35, blue)
+        check("三根白柱已绘制（>3% 像素）", white > total * 0.03, white)
+
     print()
     print(f"TOTAL {PASS + FAIL}  PASS {PASS}  FAIL {FAIL}")
     return 0 if FAIL == 0 else 1

@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import ctypes
 import os
-import sys
 import threading
 import time
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal, QObject
-from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QLinearGradient,
+from PySide6.QtGui import (QColor, QFont, QGuiApplication, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QHBoxLayout, QLabel,
                                QLineEdit, QPlainTextEdit, QPushButton,
@@ -42,19 +41,6 @@ NAV_TITLE = {k: t for k, _i, t in NAV}
 
 SIDE_W = 226
 HEADER_H = 46
-
-
-def _icon_path() -> str:
-    bases = []
-    if getattr(sys, "frozen", False):
-        bases.append(getattr(sys, "_MEIPASS", ""))
-    bases.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    for base in bases:
-        if base:
-            p = os.path.join(base, "icon.ico")
-            if os.path.exists(p):
-                return p
-    return ""
 
 
 def set_rounded_corners(hwnd: int) -> None:
@@ -380,23 +366,23 @@ class MainWindow(QWidget):
         self.update()
 
     def _update_logo(self) -> None:
-        ico = _icon_path()
-        if ico:
-            pm = QPixmap(ico)
-            if not pm.isNull():
-                self.logo.setPixmap(pm.scaled(30, 30, Qt.KeepAspectRatio,
-                                              Qt.SmoothTransformation))
-                return
-        # 取不到 ico 时画同款：蓝底圆角 + 三根白柱（与托盘、exe 图标同形）
-        p = THEME.p
-        pm = QPixmap(60, 60)
-        pm.setDevicePixelRatio(2.0)
+        """左上角品牌图标：矢量自绘（蓝色圆角方 + 三根白柱），与托盘 / exe
+        图标同形同色。不用 QPixmap(ico) 缩放 —— ICO 是 256px 位图，缩到 30px
+        又没按 DPR 放大，边缘就糊了（2026-12 反馈）。矢量画在逻辑坐标上，
+        再按 DPR 放大画布，任何缩放级别都清晰。"""
+        dpr = self.devicePixelRatioF() or 1.0
+        size = 30
+        # 画布按 DPR 放大（物理像素），内容仍按 30x30 逻辑坐标画，Qt 以
+        # 矢量方式光栅化，边缘不会糊
+        pm = QPixmap(int(size * dpr), int(size * dpr))
+        pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.transparent)
         painter = QPainter(pm)
         painter.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(0, 0, 30, 30)
+        rect = QRectF(0, 0, size, size)
         path = QPainterPath()
         path.addRoundedRect(rect, 8, 8)
+        # 底：品牌固定蓝（与 icon.ico / 托盘图标同款，不随主题变色）
         g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
         g.setColorAt(0, QColor(76, 132, 255))
         g.setColorAt(1, QColor(37, 99, 235))
