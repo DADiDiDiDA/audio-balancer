@@ -889,6 +889,12 @@ class Engine:
         _eg, _ee = self._eq_targets(cfg)
         eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
         eq.reset()
+        # 程序增强副本的并行滤波链（v1.12.0）：副本与主链同参数、同重置时机，
+        # 叠加后频响与相位仍与原始程序一致（否则 150% 叠加会变成梳状染色）
+        dc2 = DcBlocker(SR, fc=self._num(cfg, "dc_blocker_hz", 10, 1, 120), channels=CHANNELS)
+        eq2 = GraphicEQ(SR, CHANNELS)
+        eq2.set_targets(_eg, _ee, cfg.get("passthrough", False))
+        eq2.reset()
 
         state = {"gain": 0.0, "lufs": -70.0, "underrun": 0, "warm": 0.0,
                  # fresh：启动/静音恢复后的第一段音频，允许「要衰减就直接落位」
@@ -1116,13 +1122,11 @@ class Engine:
                         if not np.all(np.isfinite(x)):
                             x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
-                        # 程序增强：被提升的程序已从主混音静音，把它经进程级回环
-                        # 采到的副本按比例加回来。加在 DSP 之前：EQ / 响度测量
-                        # 照常覆盖它，静音快路径也能判到「其实有声音」。
-                        if boost is not None:
-                            extra = boost.take(blk)
-                            if extra is not None:
-                                x = x + extra
+                        # 程序增强（v1.12.0）：不再静音原会话、也不再在测量前混入副本。
+                        # 这里先记下原始主混音块，等响度测量之后再叠加增强副本——
+                        # 加在测量前会被 AGC 当成「变响了」再压回去（实测输入 +3.01 dB
+                        # → gain −3.01 dB → 输出 −0.00 dB）。
+                        main_ref = x
 
                         # 数字静音（一块全是 0）才是快路径的目标；-0.000001 这种
                         # 底噪块不算，老老实实走完整链路，绝不会漏掉真实声音
@@ -1144,6 +1148,9 @@ class Engine:
                             _eg, _ee = self._eq_targets(cfg)
                             eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
                             eq.reset()
+                            dc2.reset()
+                            eq2.set_targets(_eg, _ee, cfg.get("passthrough", False))
+                            eq2.reset()
                             # guard 也必须 reset：它记着静音前那一块的尾部电平，
                             # 恢复的第一块会被判成「不连续」，于是从那个早已不存在的
                             # 电平淡入 —— 听感就是恢复瞬间「噗」一下。
@@ -1151,6 +1158,8 @@ class Engine:
                             state["warm"] = 0.0
                             state["gain"] = min(0.0, float(state["gain"]))
                             state["fresh"] = True
+                            if boost is not None:
+                                boost.reset_align()
                         if silent_block and (fast or quiet >= quiet_need):
                             if not fast:
                                 fast = True
@@ -1162,6 +1171,11 @@ class Engine:
                                 _eg, _ee = self._eq_targets(cfg)
                                 eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
                                 eq.reset()
+                                dc2.reset()
+                                eq2.set_targets(_eg, _ee, cfg.get("passthrough", False))
+                                eq2.reset()
+                                if boost is not None:
+                                    boost.reset_align()
                                 guard.reset()
                                 state["warm"] = 0.0
                                 state["gain"] = min(0.0, float(state["gain"]))
@@ -1191,11 +1205,23 @@ class Engine:
                         # 前台程序绑定了音效时，这里自动换成它的预设。
                         _eg, _ee = self._eq_targets(cfg)
                         eq.set_targets(_eg, _ee, cfg.get("passthrough", False))
+                        eq2.set_targets(_eg, _ee, cfg.get("passthrough", False))
                         x = eq.process(x)
 
                         # 测量在增益之前：闭环天然稳定
                         state["lufs"] = float(meter.update(kw.process(x)))
                         state["warm"] += blk / float(SR)
+
+                        # 程序增强副本：测量之后才叠加（AGC 看不到它，不会拉回），
+                        # 与主链同参数的 dc2/eq2 处理后再与主信号相加，一起过 AGC
+                        # 增益与限幅 → 被增强程序最终输出 ×scale（绝对更响）。
+                        if boost is not None:
+                            extra = boost.take(main_ref)
+                            if extra is not None:
+                                e = np.clip(extra, -4.0, 4.0)
+                                e = dc2.process(e)
+                                e = eq2.process(e)
+                                x = x + e
 
                         # 处理前衰减：测量之后、增益/限幅之前把信号降下来。
                         # 效果 = 整体音量下降这么多，同时给限幅器留余量。

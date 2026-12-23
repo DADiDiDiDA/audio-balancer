@@ -117,9 +117,10 @@ with mock.patch.object(procloop, "find_pids",
                        side_effect=lambda n: [111] if n == "foo.exe" else []):
     want = mgr._desired()
 check("只算 >100% 的条目且倍率 1.5", want == {111: ("foo.exe", 1.5)}, want)
-check("没有增强时 take 返回 None", mgr.take(1600) is None)
+check("没有增强时 take 返回 None", mgr.take(np.zeros((480, 2), np.float32)) is None)
 check("没有目标时 has_targets 为 False", mgr.has_targets() is False)
-mgr._caps[999] = {"pl": None, "scale": 1.5, "name": "foo", "tree": {999}}
+mgr._caps[999] = {"pl": None, "scale": 1.5, "name": "foo", "hist": [],
+                  "lag": 0, "sign": 0, "score": 0.0}
 check("有目标时 has_targets 为 True", mgr.has_targets() is True)
 mgr._caps.clear()
 
@@ -174,9 +175,8 @@ print("== 8) 崩溃恢复：静音状态落盘 / 启动还原 ==")
 c8 = config_mod.Config(path=os.path.join(tmp, "c8.json"))
 c8.set("program_boost_map", {"self.exe": 150}, force=True)
 mgr8 = procloop.BoostManager(c8)
-mgr8._muted["session-X"] = (4242, False)   # 我们静音的
-mgr8._muted["session-Y"] = (5151, True)    # 用户原本就静音的
-mgr8._persist()
+# v1.12.0 起增强不再静音原会话；但旧版（≤v1.11.1）可能留下静音账，升级后必须能还原
+procloop._save_mute_state(c8, {"session-X": (4242, False), "session-Y": (5151, True)})
 state8 = procloop._load_mute_state(c8)
 check("只把「我们静音的」写进恢复记录",
       set(state8) == {"session-X"} and state8["session-X"] == (4242, False), state8)
@@ -278,28 +278,74 @@ procloop._ACT_KEEP[:] = [None] * 0
 check("硬上限足够大（不频繁激活时不需要丢弃）", procloop._MAX_KEEP >= 128,
       procloop._MAX_KEEP)
 
-# (B) _drop 里 restore_sessions 抛异常也必须把账清掉。
-#     否则那批记录永远留在 _muted 里、被 _persist 写进状态文件，
-#     程序退出后重启也不会再尝试还原 —— 用户程序永久没声音。
-_bm = procloop.BoostManager.__new__(procloop.BoostManager)
-import threading as _th2
-_bm._lock = _th2.RLock()
-_bm._caps = {}
-_bm._muted = {"sess-A": (111, False)}
-_bm._stop = _th2.Event()
-_bm.config = mock.MagicMock()
-_bm.config.path = os.path.join(tempfile.mkdtemp(prefix="ab_drop_"), "config.json")
-_persisted = []
-_orig_save = procloop._save_mute_state
-procloop._save_mute_state = lambda cfg, m: _persisted.append(dict(m))
-try:
-    with mock.patch.object(procloop, "restore_sessions",
-                           side_effect=RuntimeError("COM busy")):
-        _bm._drop(111)
-finally:
-    procloop._save_mute_state = _orig_save
-check("还原抛异常也要清掉静音账（否则永久没声音）", _bm._muted == {}, _bm._muted)
-check("还原异常后仍会落盘一次空账", _persisted == [{}], _persisted)
+print("== 11) 叠加式增强（v1.12.0）：对齐/极性/置信不足不叠加 ==")
+import engine as _eng_mod
+
+
+class _FakePl:
+    """按预置序列输出副本块的假采集器（每块 (480,2) float32）。"""
+    def __init__(self, blocks):
+        self._blocks = list(blocks)
+        self.error = ""
+        self._thread = type("T", (), {"is_alive": lambda s: True})()
+
+    def read(self, n):
+        if self._blocks:
+            return self._blocks.pop(0)
+        return np.zeros((int(n), 2), np.float32)
+
+    def stop(self, timeout=0.5):
+        pass
+
+
+rng = np.random.default_rng(1234)
+p_blk = (rng.standard_normal((480, 2)) * 0.1).astype(np.float32)
+# 实测：进程回环副本与主路径零延迟、极性相反（copy = -program）
+mgrA = procloop.BoostManager(config_mod.Config(path=os.path.join(tmp, "cA.json")))
+mgrA._caps[1] = {"pl": _FakePl([-p_blk] * 8), "scale": 1.5, "name": "x.exe",
+                 "hist": type("D", (), {"append": lambda s, b: s.__dict__.setdefault("l", []).append(b),
+                                        "__len__": lambda s: len(s.__dict__.get("l", [])),
+                                        "__getitem__": lambda s, i: s.__dict__["l"][i]})(),
+                 "lag": 0, "sign": 0, "score": 0.0}
+# 用真正的 deque 承载历史
+from collections import deque as _dq
+mgrA._caps[1]["hist"] = _dq(maxlen=mgrA.HIST)
+outs = []
+for _ in range(4):
+    outs.append(mgrA.take(p_blk))
+last = outs[-1]
+check("锁定极性/对齐后 take 返回 0.5×程序副本（1.5−1，反相副本被翻正）",
+      last is not None and last.shape == (480, 2)
+      and float(np.max(np.abs(last - 0.5 * p_blk))) < 1e-5,
+      None if last is None else float(np.max(np.abs(last - 0.5 * p_blk))))
+check("锁定后连续每块都是 0.5×程序副本（极性/对齐稳定）",
+      all(o is not None and float(np.max(np.abs(o - 0.5 * p_blk))) < 1e-5 for o in outs),
+      [None if o is None else round(float(np.max(np.abs(o - 0.5 * p_blk))), 6) for o in outs])
+
+# 副本全零（程序没声音）→ 不叠加
+mgrB = procloop.BoostManager(config_mod.Config(path=os.path.join(tmp, "cB.json")))
+mgrB._caps[1] = {"pl": _FakePl([np.zeros((480, 2), np.float32)] * 6), "scale": 1.5,
+                 "name": "x.exe", "hist": _dq(maxlen=mgrB.HIST),
+                 "lag": 0, "sign": 0, "score": 0.0}
+check("副本静音时不叠加", mgrB.take(p_blk) is None)
+
+# 主混音与副本毫无相关（别的程序在响）：不叠加
+mgrC = procloop.BoostManager(config_mod.Config(path=os.path.join(tmp, "cC.json")))
+other = (rng.standard_normal((480, 2)) * 0.1).astype(np.float32)
+mgrC._caps[1] = {"pl": _FakePl([other * 5] * 8), "scale": 1.5, "name": "x.exe",
+                 "hist": _dq(maxlen=mgrC.HIST), "lag": 0, "sign": 0, "score": 0.0}
+resC = [mgrC.take(p_blk) for _ in range(4)]
+check("主/副本不相关（置信不足）→ 不叠加", all(r is None for r in resC), resC)
+
+# H3：增强必须叠加在响度测量之后（源码顺序断言）
+_src_eng = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine.py"),
+                encoding="utf-8").read()
+_i_lufs = _src_eng.index('state["lufs"] = float(meter.update(kw.process(x)))')
+_i_take = _src_eng.index("extra = boost.take(main_ref)")
+check("增强叠加在响度测量之后（AGC 看不到增强 → 不拉回）", _i_take > _i_lufs,
+      (_i_lufs, _i_take))
+check("叠加前副本经与主链同参数的 dc2/eq2 处理",
+      _src_eng.index("dc2.process(e)") > _i_take and _src_eng.index("eq2.process(e)") > _i_take)
 
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))

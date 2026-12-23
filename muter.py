@@ -17,6 +17,7 @@ import ctypes.wintypes  # noqa: F401  （显式导入，别依赖其它库顺手
 import json
 import math
 import os
+import re
 
 import psutil
 from comtypes import CLSCTX_ALL
@@ -123,11 +124,16 @@ class Muter:
 
     # ---------- 原音量状态（跨进程重启保留） ----------
     def _state_path(self):
+        # 会话隔离（v1.12.0）：配置是 config.sessionN.json 时，静音记录跟着用
+        # mute_state.sessionN.json —— 两个会话各记各的，互不覆盖
         try:
-            base = os.path.dirname(str(self.config.path))
+            cp = str(self.config.path)
+            base = os.path.dirname(cp)
+            m = re.match(r"^config(\.session\d+)\.json$", os.path.basename(cp))
+            name = "mute_state%s.json" % (m.group(1) if m else "")
         except Exception:
             return ""
-        return os.path.join(base, "mute_state.json") if base else ""
+        return os.path.join(base, name) if base else ""
 
     def _load_saved(self):
         p = self._state_path()

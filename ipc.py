@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 
+import config as _config
 from config import config_dir
 
 # 状态文件必须和配置放同一个目录：配置在便携目录时它就在 exe 旁边，
@@ -19,7 +20,23 @@ from config import config_dir
 # 只读位置时，两个进程都写不进状态文件 —— 界面读不到状态 → 12 秒宽限期
 # 一到就按「核心已退出」自己关掉，用户看到的是「界面一打开就没了」。
 STATUS_NAME = ".audiobalancer_status.json"
+# 兼容旧引用（固定路径）；实际读写一律走 status_path()：
+# independent 模式下非本机会话用它自己的 .sessionN 文件（v1.12.0 会话隔离）。
 STATUS_PATH = os.path.join(config_dir(), STATUS_NAME)
+_DEFAULT_STATUS_PATH = STATUS_PATH
+
+
+def status_path():
+    """当前会话应读写的状态文件路径（会话隔离见 config.scoped_artifact_path）。
+
+    STATUS_PATH 被外部显式改写过（测试 / 特殊场景）时优先用它，保持旧用法兼容。
+    """
+    if STATUS_PATH != _DEFAULT_STATUS_PATH:
+        return STATUS_PATH
+    try:
+        return _config.scoped_artifact_path(STATUS_NAME)
+    except Exception:
+        return STATUS_PATH
 
 # 用 Global\ 而非 Local\：Local 内核对象按会话隔离，远程桌面会另开一个会话，
 # 导致每个会话各起一个核心进程、抢同一个 CABLE 设备（表现：报「找不到 CABLE」
@@ -106,11 +123,12 @@ def set_event(name, local=False):
 def write_status(data):
     tmp = None
     try:
-        folder = os.path.dirname(STATUS_PATH) or "."
+        path = status_path()
+        folder = os.path.dirname(path) or "."
         fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, STATUS_PATH)
+        os.replace(tmp, path)
         tmp = None
         return True
     except Exception:
@@ -124,16 +142,16 @@ def write_status(data):
                 pass
 
 
-def read_status():
+def read_status(path=None):
     try:
-        with open(STATUS_PATH, "r", encoding="utf-8-sig") as f:
+        with open(path or status_path(), "r", encoding="utf-8-sig") as f:
             return json.load(f)
     except Exception:
         return {}
 
 
-def status_age():
+def status_age(path=None):
     try:
-        return abs(__import__("time").time() - os.path.getmtime(STATUS_PATH))
+        return abs(__import__("time").time() - os.path.getmtime(path or status_path()))
     except Exception:
         return 1e9

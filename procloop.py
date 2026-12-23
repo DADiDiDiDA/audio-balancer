@@ -19,6 +19,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -436,8 +437,13 @@ _MUTE_STATE = "boost_mute_state.json"
 
 
 def _mute_state_path(config):
+    # 会话隔离（v1.12.0）：配置是 config.sessionN.json 时，静音记录也跟着用
+    # boost_mute_state.sessionN.json（两个会话各记各的）
     try:
-        return os.path.join(os.path.dirname(os.path.abspath(config.path)), _MUTE_STATE)
+        cp = os.path.abspath(str(config.path))
+        m = re.match(r"^config(\.session\d+)\.json$", os.path.basename(cp))
+        name = "boost_mute_state%s.json" % (m.group(1) if m else "")
+        return os.path.join(os.path.dirname(cp), name)
     except Exception:
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), _MUTE_STATE)
 
@@ -642,35 +648,41 @@ def tree_pids(root_pid):
 
 
 # ---------------------------------------------------------------- 管理器
-class BoostManager:
-    """「单程序额外提升音量」的生命周期管理。
 
-    独立线程每 0.4s 看一次配置与进程表：
-      · 新目标出现 → 起进程回环采集；就绪后才静音它的会话（防止「静音了没声音」）
-      · 目标消失 / 配置删掉 → 停采集并把会话静音还回去
-      · 进程换了 PID（重启）→ 自动重建
-    音频线程只调 take(frames)（纯内存读取），不碰 COM。
+
+class BoostManager:
+    """「单程序额外提升音量」的生命周期管理（v1.12.0：叠加式增强，不再静音原会话）。
+
+    为什么改（实测，Win11 26100）：
+      · 会话被 SetMute 后约 0.3s，Application Loopback 采集只剩静音（解除静音即恢复）；
+        会话主音量归 0 时采集同步归零（1.0→-23dB / 0.5→-29dB / 0→静音）。
+        旧的「静音原会话 + 回环采副本」去重做法会让被增强程序**完全无声**（H11）。
+    现方案：**不动原会话**。进程回环副本按 (scale−1) 叠加回主混音：
+        该程序最终 = 原始 1.0 + 副本×(scale−1) = scale 倍。
+      叠加发生在响度测量之后（engine 侧），AGC 不会把它拉回（H3）。
+      同步逐块读取时副本与主路径实测**零延迟、极性相反**；这里用短时归一化
+      互相关自动求「块偏移 + 极性」，置信不足时宁可不叠加（绝不错位叠出回声）。
+
+    线程：独立线程每 0.4s 看一次配置与进程表；音频线程只调 take(x)（纯内存）。
     """
 
     POLL = 0.4
+    HIST = 10          # 每个目标的副本历史块数（约 100ms）
+    MAX_LAG = 6        # 对齐搜索的最大块偏移
+    MIN_CONF = 0.28    # 相关系数绝对值下限（低于此值不叠加）
 
     def __init__(self, config, samplerate=48000, channels=2, log=None):
         self.config = config
         self.samplerate = int(samplerate)
         self.channels = int(channels)
         self._log = log or (lambda m: None)
-        self._caps = {}       # pid -> {"pl": ProcessLoopback, "scale": float, "name": str, "tree": set}
-        self._muted = {}      # 会话标识 -> (pid, 原来是不是静音)（False = 我们静音的，要还原）
+        # pid -> {"pl": ProcessLoopback, "scale": float, "name": str,
+        #         "hist": deque[ndarray], "lag": int, "sign": int, "score": float}
+        self._caps = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
         self.error = ""
-
-    def _persist(self):
-        """把「我们静音过、将来要还原」的记录写盘（崩溃后下次启动能收回来）。"""
-        with self._lock:
-            owed = {k: rec for k, rec in self._muted.items() if not rec[1]}
-        _save_mute_state(self.config, owed)
 
     def names(self):
         """正在增强的程序名（给状态/界面）。"""
@@ -681,7 +693,7 @@ class BoostManager:
         if not available():
             self.error = "系统不支持进程级回环"
             return False
-        # 上次被强杀/崩溃时留下的静音先还原，否则游戏会一直没声音。
+        # 旧版本（≤v1.11.1）是「静音原会话」：升级/崩溃后可能留有静音账，先还原
         try:
             restore_leftover_mutes(self.config)
         except Exception:
@@ -696,7 +708,6 @@ class BoostManager:
         if t is not None and t is not threading.current_thread():
             t.join(timeout)
         self._thread = None
-        # 兜底：线程没退 / 从没跑过，也要停采集并把静音还回去
         with self._lock:
             caps = list(self._caps.values())
             self._caps.clear()
@@ -705,41 +716,96 @@ class BoostManager:
                 ent["pl"].stop(1.0)
             except Exception:
                 pass
-        # 与 _run 线程共用 _muted，先拷贝出去再还原/清空，避免 join 超时后
-        # 后台线程还在改它时读到半更新状态（RuntimeError: dict changed size）。
-        with self._lock:
-            owed = dict(self._muted)
-            self._muted.clear()
         try:
-            restore_sessions(owed)
-        except Exception:
-            pass
-        # 正常退出：清掉崩溃恢复用的记录（此时内存已清空，写空即删文件）
-        try:
-            _save_mute_state(self.config, {})
+            _save_mute_state(self.config, {})      # 清掉旧版遗留的静音账文件
         except Exception:
             pass
 
     def has_targets(self):
-        """是否有正在增强的目标（音频线程用，避免欠载时把增强音频一起丢掉）。"""
         with self._lock:
             return bool(self._caps)
 
-    def take(self, frames):
-        """音频线程调：取 frames 帧，各目标乘自己的比例相加；没有增强时返回 None。"""
+    def reset_align(self):
+        """清空对齐/极性状态（静音快路径进出时调用，恢复后重新锁定）。"""
+        with self._lock:
+            ents = list(self._caps.values())
+        for ent in ents:
+            try:
+                ent["hist"].clear()
+            except Exception:
+                pass
+            ent["lag"] = 0
+            ent["sign"] = 0
+            ent["score"] = 0.0
+
+    def take(self, x):
+        """音频线程每块调：x = 当前主混音块（原始、未处理）。
+
+        返回与本块对齐、同极性的「增强副本之和 ×(scale−1)」（float64，形状同 x）；
+        无目标 / 置信不足时返回 None。
+        """
         with self._lock:
             ents = list(self._caps.values())
         if not ents:
             return None
+        xa = np.asarray(x, dtype=np.float64)
+        if xa.ndim == 1:
+            xa = xa[:, None]
+        xm = xa.mean(axis=1)
+        frames = int(xm.shape[0])
+        if frames <= 0:
+            return None
+        nx = float(np.linalg.norm(xm))
         out = None
         for ent in ents:
+            pl = ent.get("pl")
+            hist = ent.get("hist")
+            if pl is None or hist is None:
+                continue
             try:
-                buf = ent["pl"].read(frames)
+                buf = pl.read(frames)
             except Exception:
                 continue
-            sc = np.float32(ent.get("scale") or 1.0)
-            out = buf * sc if out is None else out + buf * sc
-        if out is None or not out.any():
+            if buf is None or len(buf) == 0:
+                continue
+            b = np.asarray(buf, dtype=np.float64)
+            if b.ndim == 1:
+                b = b[:, None]
+            hist.append(b.astype(np.float32))
+            if nx < 1e-7:
+                continue                      # 主混音静音：无从判对齐
+            lag = int(ent.get("lag") or 0)
+            sign = int(ent.get("sign") or 0)
+            score = float(ent.get("score") or 0.0)
+            best_k, best_c = lag, 0.0
+            lim = min(len(hist) - 1, self.MAX_LAG)
+            for k in range(0, lim + 1):
+                rep = hist[-1 - k]
+                rm = np.asarray(rep, dtype=np.float64).mean(axis=1)
+                nr = float(np.linalg.norm(rm))
+                if nr < 1e-7:
+                    continue
+                c = float(np.dot(xm, rm) / (nx * nr))
+                if abs(c) > abs(best_c):
+                    best_k, best_c = k, c
+            if abs(best_c) >= self.MIN_CONF:
+                cand_sign = 1 if best_c > 0 else -1
+                if sign == 0:
+                    lag, sign, score = best_k, cand_sign, abs(best_c)
+                elif best_k != lag or cand_sign != sign:
+                    # 换对齐/极性要更可信才切，避免弱相关时来回抖
+                    if abs(best_c) >= max(self.MIN_CONF, score * 1.10):
+                        lag, sign, score = best_k, cand_sign, abs(best_c)
+                else:
+                    score = 0.8 * score + 0.2 * abs(best_c)
+            ent["lag"], ent["sign"], ent["score"] = lag, sign, score
+            if sign == 0 or score < self.MIN_CONF:
+                continue
+            k = min(lag, len(hist) - 1)
+            rep = hist[-1 - k]
+            w = (float(ent.get("scale") or 1.0) - 1.0) * float(sign)
+            out = rep * w if out is None else out + rep * w
+        if out is None:
             return None
         return out.astype(np.float64, copy=False)
 
@@ -783,8 +849,8 @@ class BoostManager:
             scale = min(150, pct) / 100.0
             low = str(name).strip().lower()
             for pid in find_pids(low):
-                # 绝不采/静音自己：PyInstaller 的 bootloader 父进程与真进程
-                # 同名，两个都要跳过，否则「把自己加进名单」时父进程会被静音。
+                # 绝不采/增强自己：PyInstaller 的 bootloader 父进程与真进程同名，
+                # 两个都要跳过，否则「把自己加进名单」时父进程会被增强。
                 if pid in (os.getpid(), os.getppid()):
                     continue
                 want[pid] = (low, scale)
@@ -803,15 +869,12 @@ class BoostManager:
             if ent is None:
                 self._add(pid, name, scale)
             else:
-                # 采集线程中途死亡（设备切换 / 格式变化 / COM 错误）时，
-                # ent 还挂在 _caps 里，这里只改倍率的话增强就静默失效了：
-                # 必须先 drop（还原静音）再重建采集。
+                # 采集线程中途死亡（设备切换 / 格式变化 / COM 错误）时重建采集
                 if self._capture_dead(ent.get("pl")):
                     self._drop(pid)
                     self._add(pid, name, scale)
                 else:
                     ent["scale"] = scale
-        self._ensure_muted()
 
     @staticmethod
     def _capture_dead(pl) -> bool:
@@ -833,85 +896,30 @@ class BoostManager:
         if not ok:
             self.error = pl.error or "进程回环启动失败"
             return
-        tree = tree_pids(pid)
-        saved = mute_sessions(tree)
-        if self._stop.is_set():
-            pl.stop(0.5)
-            restore_sessions({k: rec for k, rec in saved.items() if not rec[1]})
-            return
-        # 记录「会话标识 → (pid, 原静音值)」；setdefault 保证后续轮次
-        # 不会把首次记录的原状态覆盖成「我们静音后的 True」。
-        for key, rec in saved.items():
-            self._muted.setdefault(key, rec)
-        if saved:
-            self._persist()
         with self._lock:
-            self._caps[pid] = {"pl": pl, "scale": float(scale), "name": name, "tree": tree}
-        if saved or tree:
-            self.error = ""
+            self._caps[pid] = {"pl": pl, "scale": float(scale), "name": name,
+                               "hist": deque(maxlen=self.HIST),
+                               "lag": 0, "sign": 0, "score": 0.0}
+        self.error = ""
 
     def _drop(self, pid):
         with self._lock:
             ent = self._caps.pop(pid, None)
-            still = set()
-            for e in self._caps.values():
-                still |= set(e.get("tree") or ())
         if ent is not None:
             try:
                 ent["pl"].stop(1.5)
             except Exception:
                 pass
-        # 不在任何现存目标树里的静音，还原（rec[0] 是 pid）
-        restore = {k: rec for k, rec in list(self._muted.items()) if rec[0] not in still}
-        if restore:
-            # restore_sessions 里是逐条 COM 调用，会话正好在退出、端点正在切换时
-            # 单条失败很常见。以前这里没有 try：一次异常就跳过下面的 pop/_persist，
-            # 那批记录永远留在 _muted 里 —— 之后既不会再尝试还原（它已经不在任何
-            # 目标树里），又会被 _persist 写进状态文件，程序就永久没声音了。
-            # 所以失败也要把记录清掉：宁可少还原一次（进程本身就退出了，会话随之
-            # 消失），也不能留一条永远还不掉的账。
-            try:
-                restore_sessions(restore)
-            except Exception:
-                pass
-            for p in restore:
-                self._muted.pop(p, None)
-            self._persist()
-
-    def _ensure_muted(self):
-        """新会话出现 / 静音被人改回去时补上；同时更新子进程树。"""
-        with self._lock:
-            entries = [(pid, dict(ent)) for pid, ent in self._caps.items()]
-        for pid, ent in entries:
-            tree = set(ent.get("tree") or ()) | tree_pids(pid)
-            saved = mute_sessions(tree)
-            added = False
-            for key, rec in saved.items():
-                if key not in self._muted:
-                    self._muted[key] = rec
-                    added = True
-            if added:
-                self._persist()
-            with self._lock:
-                if pid in self._caps:
-                    self._caps[pid]["tree"] = tree
 
     def _teardown(self):
         with self._lock:
-            caps = list(self._caps.items())
-        for pid, ent in caps:
+            caps = list(self._caps.values())
+            self._caps.clear()
+        for ent in caps:
             try:
                 ent["pl"].stop(1.0)
             except Exception:
                 pass
-        with self._lock:
-            self._caps.clear()
-            owed = dict(self._muted)
-            self._muted.clear()
-        try:
-            restore_sessions(owed)
-        except Exception:
-            pass
         try:
             _save_mute_state(self.config, {})
         except Exception:

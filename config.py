@@ -5,6 +5,7 @@
 """
 import contextlib
 import copy
+import ctypes
 import json
 import os
 import re
@@ -362,6 +363,75 @@ def config_dir():
     return _CONFIG_DIR
 
 
+# ---------------------------------------------------------------------------
+# 独立运行（independent）下的「会话隔离」（v1.12.0）
+#
+# 产品语义：independent = 本机会话与远程桌面会话各跑一套、互不干扰。
+# 所以状态 / 配置 / 静音记录都要按会话分开，否则两侧核心会互相覆盖：
+# 实测过同一份 .audiobalancer_status.json 被两个会话的核心交替写入（健康态 ↔
+# 「找不到 CABLE」错误态乱跳）、日志互插。
+#
+# 隔离规则：只有在 session_policy=independent 且「不是本机会话（非活动控制台
+# 会话）」时才加 `.session<N>` 后缀；本机会话继续用原文件名（兼容现有配置与
+# 所有既有路径假设）。session_policy 是全局开关：始终读主 config.json。
+# ---------------------------------------------------------------------------
+
+def _session_pair():
+    """(当前进程会话 ID, 活动控制台会话 ID)；查询失败给 (-1, -1)。"""
+    try:
+        k32 = ctypes.windll.kernel32
+        sid = ctypes.c_ulong(0xFFFFFFFF)
+        ok = k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(sid))
+        con = int(k32.WTSGetActiveConsoleSessionId())
+        return (int(sid.value) if ok else -1), con
+    except Exception:
+        return -1, -1
+
+
+def _base_config_path():
+    return os.path.join(config_dir(), "config.json")
+
+
+def policy_value_raw():
+    """全局 session_policy（永远读主 config.json，不读会话私有配置）。"""
+    try:
+        with open(_base_config_path(), "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            v = data.get("session_policy")
+            if v in ("local_primary", "independent"):
+                return v
+    except Exception:
+        pass
+    return "local_primary"
+
+
+def session_suffix():
+    """independent 模式下非本机会话的文件名后缀（如 '.session2'）；否则 ''。"""
+    sid, con = _session_pair()
+    if sid <= 0 or sid == con:
+        return ""
+    if policy_value_raw() != "independent":
+        return ""
+    return ".session%d" % sid
+
+
+def scoped_config_path():
+    suf = session_suffix()
+    if not suf:
+        return _base_config_path()
+    return os.path.join(config_dir(), "config" + suf + ".json")
+
+
+def scoped_artifact_path(name):
+    """状态/静音记录等落盘文件：独立模式非本机会话加 '.sessionN' 后缀隔离。"""
+    suf = session_suffix()
+    if not suf:
+        return os.path.join(config_dir(), name)
+    root, ext = os.path.splitext(name)
+    return os.path.join(config_dir(), root + suf + ext)
+
+
 @contextlib.contextmanager
 def _file_lock(path, timeout=2.0):
     """给配置文件加一个跨进程独占锁（拿不到也继续，宁可竞争也别丢改动）。
@@ -410,7 +480,34 @@ def _file_lock(path, timeout=2.0):
 
 class Config:
     def __init__(self, path=None, autosave_delay=0.4):
-        self.path = path or os.path.join(config_dir(), "config.json")
+        # 会话隔离（v1.12.0）：independent 下非本机会话用自己的 config.sessionN.json。
+        # 第一次启动时从主 config.json 播种一份（之后两侧互不影响）。
+        self._scoped = False
+        if path is None:
+            suf = session_suffix()
+            if suf:
+                p = os.path.join(config_dir(), "config" + suf + ".json")
+                self._scoped = True
+                if not os.path.exists(p):
+                    try:
+                        with open(_base_config_path(), "r", encoding="utf-8-sig") as f:
+                            raw = f.read()
+                        tmp = p + ".seed.tmp"
+                        with open(tmp, "w", encoding="utf-8") as f:
+                            f.write(raw)
+                        os.replace(tmp, p)
+                    except Exception:
+                        pass
+                path = p
+            else:
+                path = _base_config_path()
+        else:
+            try:
+                self._scoped = bool(re.match(r"^config\.session\d+\.json$",
+                                             os.path.basename(str(path))))
+            except Exception:
+                self._scoped = False
+        self.path = path
         self.save_error = None
         self.load_error = None
         self.saved_at = 0.0
@@ -442,6 +539,12 @@ class Config:
                 data = json.load(f)
             if isinstance(data, dict):
                 self.load_error = None
+                # 会话私有配置（independent 下的远程会话）不保存 session_policy：
+                # 这个开关是全局的，始终以主 config.json 为准（否则两个会话各改各的
+                # 策略，谁都不知道该听谁的）。
+                if self._scoped:
+                    data = dict(data)
+                    data["session_policy"] = policy_value_raw()
                 with self._lock:
                     # 老配置升级：打开过「在远程桌面中接管」(rdp_takeover=True) 的用户
                     # 升级后默认就是「独立模式」——否则新默认「本机优先」会突然剥夺他们
