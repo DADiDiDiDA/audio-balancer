@@ -224,6 +224,33 @@ except Exception:
     writable = False
 check("log 目录可写", writable, base)
 
+print("== 8. 托盘图标取帧（v1.14.6 模糊修复） ==")
+import io as _io
+try:
+    from main import make_icon_image
+    img = make_icon_image()
+    check("make_icon_image 返回非空图像", img is not None)
+    if img is not None:
+        # 修复后应优先取 256px 大帧（而不是 64px），pystray 保存 ICO 才能带小尺寸原生帧
+        check("取帧尺寸 >= 256", max(img.size) >= 256, img.size)
+        # 模拟 pystray 保存逻辑：256px 源 → ICO 应含 16px 原生帧
+        from PIL import Image as _PILImage
+        import os as _os, tempfile as _tf
+        fd, fn = _tf.mkstemp(suffix=".ico")
+        _os.close(fd)
+        try:
+            img.save(fn, format="ICO")
+            with _PILImage.open(fn) as _out:
+                _sizes = _out.info.get("sizes", [])
+            check("保存 ICO 含 16px 原生帧", (16, 16) in _sizes, _sizes)
+        finally:
+            try:
+                _os.remove(fn)
+            except Exception:
+                pass
+except Exception as _e:
+    check("图标取帧回归", False, repr(_e))
+
 print()
 if FAIL:
     print("失败项: %s" % FAIL)

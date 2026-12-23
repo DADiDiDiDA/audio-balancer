@@ -406,7 +406,10 @@ def make_icon_image():
         from PIL import Image, ImageDraw
         img = None
         with Image.open(ico) as f:
-            for sz in (64, 32, 256, 48):
+            # 优先取 256px 大帧：pystray 会把传入图片 save 成 ICO（默认带全尺寸
+            # 帧），Windows 托盘按原生小帧显示。若取 64px 帧，生成的 ICO 最大
+            # 只有 64px，托盘显示时从 64px 缩到 ~16px → 图标模糊（2026-12 反馈）。
+            for sz in (256, 128, 64, 48, 32):
                 try:
                     f.size = (sz, sz)
                     f.load()
