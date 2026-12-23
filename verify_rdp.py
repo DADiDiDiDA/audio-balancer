@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -23,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import session
 import ipc
 import config as config_mod
+import engine as engine_mod
 from config import Config, DEFAULTS
 from engine import Engine
 from device_guard import DeviceGuard
@@ -160,6 +162,89 @@ else:
     check("能挑出交还的真实设备", tgt is not None, tgt[1] if tgt else None)
     check("挑的不是虚拟声卡", tgt is None or "cable" not in tgt[1].lower(),
           tgt[1] if tgt else None)
+
+print("== 7. 设备失效 15 次：临时忽略而不清配置偏好（v1.11.1） ==")
+p7 = os.path.join(tmp, "dev15.json")
+c7 = Config(path=p7)
+c7.update({"input_device": "CABLE In 16ch", "output_device": "耳机 (USB DAC)",
+           "input_device_id": "{in-id}", "output_device_id": "{out-id}"})
+c7.save_now()
+
+
+class _D7:
+    def __init__(self, name, did):
+        self.name = name
+        self.id = did
+
+
+spk7 = [_D7("CABLE In 16ch", "in-id"), _D7("耳机 (USB DAC)", "out-id"),
+        _D7("扬声器 (Realtek)", "spk-id")]
+_orig_all = engine_mod.sc.all_speakers
+engine_mod.sc.all_speakers = lambda: list(spk7)
+
+logs7 = []
+calls7 = []
+
+
+def boom7():
+    calls7.append(1)
+    raise Exception("音频链路中断：Error 0x8889000a")
+
+
+class _FW7:
+    def wait(self, t):
+        return True
+
+    def clear(self):
+        pass
+
+
+eng7 = Engine(c7, log=logs7.append)
+eng7._session = boom7
+eng7._rdp_blocked = lambda cfg=None: False
+eng7._wake = _FW7()
+eng7._last_in = {"name": "CABLE In 16ch", "id": "in-id"}
+eng7._last_out = {"name": "耳机 (USB DAC)", "id": "out-id"}
+eng7._run = True
+threading.Thread(target=eng7._supervise, daemon=True).start()
+t0 = time.time()
+while time.time() - t0 < 6.0 and not eng7._avoid_active():
+    time.sleep(0.005)
+time.sleep(0.03)
+eng7._run = False
+
+check("15 次同错后进入「临时忽略」", eng7._avoid_active(), (eng7._avoid_in, eng7._avoid_out))
+check("日志写明保留用户设备偏好", any("保留用户设备偏好" in s for s in logs7), logs7[:3])
+check("输出设备偏好未被清空", (c7.get("output_device") or "") == "耳机 (USB DAC)",
+      c7.get("output_device"))
+check("输入设备与端点 ID 未被清空",
+      (c7.get("input_device") or "") == "CABLE In 16ch"
+      and (c7.get("output_device_id") or "") == "{out-id}",
+      (c7.get("input_device"), c7.get("output_device_id")))
+check("忽略期间挑输出跳过坏设备", eng7._pick_output(c7.view()).name == "扬声器 (Realtek)",
+      eng7._pick_output(c7.view()).name)
+check("忽略期间有提示且说明保留原选择",
+      "保留" in (eng7.status.get("device_warning") or ""),
+      eng7.status.get("device_warning"))
+# 插拔/重连：设备清单变化 → 允许解除忽略，重新用回用户偏好
+spk7.append(_D7("HDMI (NVIDIA)", "hdmi-id"))
+check("设备清单变化能被识别（插拔/重连）", eng7._avoid_should_clear() is True)
+eng7._clear_avoid()
+pick2 = eng7._pick_output(c7.view())
+check("解除忽略后恢复用户原选择", pick2.name == "耳机 (USB DAC)", pick2.name)
+# 设备全空时（音频服务停了）必须直接报错而不是递归
+engine_mod.sc.all_speakers = lambda: []
+eng7._clear_avoid()
+eng7._avoid_in = {"name": "CABLE In 16ch", "id": ""}
+try:
+    eng7._pick_input(c7.view())
+    _raised = None
+except RecursionError as exc:
+    _raised = "RecursionError"
+except Exception as exc:
+    _raised = type(exc).__name__
+check("无任何设备时 _pick_input 直接报错不递归", _raised == "RuntimeError", _raised)
+engine_mod.sc.all_speakers = _orig_all
 
 print()
 if FAIL:

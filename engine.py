@@ -439,6 +439,16 @@ class Engine:
         # 本次会话是靠「名字 / 端点 ID / 名字子串」哪种方式认出来的（见 match_device）
         self._in_how = ""
         self._out_how = ""
+        # 临时忽略的坏设备（只在本次运行内存里生效，绝不写回 config）：
+        # 同一设备错误连错 15 次时把当前设备记为「坏」，挑选时跳过它；
+        # 用户的设备偏好（config 里的名字/ID）原样保留，设备清单一有变化
+        # （插拔 / 蓝牙重连 / 重新启用）就解除忽略，自动回到用户原来选的设备。
+        self._avoid_in = None      # {"name": str, "id": str}
+        self._avoid_out = None
+        self._avoid_sig = None     # 记下忽略当时的设备清单签名，用来发现插拔
+        # 上一次会话实际选中的设备（设备失效时按它来记「坏设备」）
+        self._last_in = None
+        self._last_out = None
         # _stop 是「当前会话」的停止信号，每次 _session() 都换一个新的。
         # 以前全生命周期共用一个 Event：重连时 _session 开头 clear() 一下，
         # 上一次会话里没能在 1.5 秒内退出的采集/播放线程立刻「复活」——
@@ -506,6 +516,71 @@ class Engine:
     def list_inputs(self):
         return self.list_devices()[0]
 
+    # ---------- 临时忽略坏设备（v1.11.1，替代清空用户设备偏好） ----------
+    @staticmethod
+    def _dev_key(dev):
+        """把设备对象或 {"name","id"} 字典统一成 {name, id} 键。"""
+        if isinstance(dev, dict):
+            return {"name": (dev.get("name") or "").strip(),
+                    "id": (dev.get("id") or "").strip()}
+        return {"name": (getattr(dev, "name", "") or "").strip(),
+                "id": (getattr(dev, "id", "") or "").strip()}
+
+    @staticmethod
+    def _devices_sig(speakers):
+        try:
+            return tuple(sorted(((s.name or "").strip(), (getattr(s, "id", "") or "").strip())
+                                for s in speakers))
+        except Exception:
+            return None
+
+    def _is_avoided(self, dev, slot):
+        av = self._avoid_in if slot == "in" else self._avoid_out
+        if not av:
+            return False
+        k = self._dev_key(dev)
+        if av.get("id") and k.get("id") and av["id"] == k["id"]:
+            return True
+        return bool(av.get("name") and k.get("name") and av["name"] == k["name"])
+
+    def _avoid_active(self):
+        return bool(self._avoid_in or self._avoid_out)
+
+    def _clear_avoid(self):
+        self._avoid_in = None
+        self._avoid_out = None
+        self._avoid_sig = None
+
+    def _avoid_should_clear(self):
+        """记下忽略之后设备清单是否变过（插拔 / 重连 / 重新启用）。"""
+        if not self._avoid_active() or self._avoid_sig is None:
+            return False
+        try:
+            sig = self._devices_sig(sc.all_speakers())
+        except Exception:
+            return False
+        return sig is not None and sig != self._avoid_sig
+
+    def _ignore_failed_devices(self):
+        """把上一次会话实际用的设备记为「临时忽略」（不写配置）。"""
+        cfg = self.config.view()
+        try:
+            self._avoid_sig = self._devices_sig(sc.all_speakers())
+        except Exception:
+            self._avoid_sig = None
+        for slot, last, key, key_id in (
+                ("in", self._last_in, "input_device", "input_device_id"),
+                ("out", self._last_out, "output_device", "output_device_id")):
+            src = last or {"name": (cfg.get(key) or "").strip(),
+                           "id": (cfg.get(key_id) or "").strip()}
+            k = self._dev_key(src)
+            if not k["name"] and not k["id"]:
+                continue
+            if slot == "in":
+                self._avoid_in = k
+            else:
+                self._avoid_out = k
+
     def _pick_input(self, cfg):
         self._in_how = ""        # 每次重新判定：走到兜底分支时不能留着上次的命中方式
         want = (cfg.get("input_device") or "").strip()
@@ -527,16 +602,26 @@ class Engine:
                     if (s.name or "").strip().lower() == low:
                         return s
         dev, how = match_device(speakers, want, want_id)
-        if dev is not None:
+        if dev is not None and not self._is_avoided(dev, "in"):
             self._in_how = how
             return dev
+        # 兜底候选里也跳过被临时忽略的设备（用户偏好仍留在配置里）
+        cands = [s for s in speakers if not self._is_avoided(s, "in")]
         for pref in ("cable input", "cable in"):
-            for s in speakers:
+            for s in cands:
                 if pref in (s.name or "").lower():
                     return s
-        for s in speakers:
+        for s in cands:
             if is_virtual(s.name):
                 return s
+        if not cands and speakers:
+            # 所有设备都被避开了：解除忽略重来一次（总比直接报错没声音好）
+            self._clear_avoid()
+            return self._pick_input(cfg)
+        if not speakers:
+            # 一个音频设备都没有（服务停了 / 驱动未装）：直接报错，别递归
+            raise RuntimeError("没有找到 CABLE 虚拟声卡。请确认 VB-CABLE 已安装，"
+                               "或到「设备」页手动选择监听输入。")
         raise RuntimeError("没有找到 CABLE 虚拟声卡。请确认 VB-CABLE 已安装，"
                            "或到「设备」页手动选择监听输入。")
 
@@ -571,18 +656,25 @@ class Engine:
         speakers = sc.all_speakers()
         if want:
             dev, how = match_device(speakers, want, want_id)
-            if dev is not None:
+            if dev is not None and self._is_avoided(dev, "out"):
+                # 用户选的设备被「临时忽略」（连续报同一设备错误）：走兜底挑别的，
+                # 但配置里的偏好原样保留
+                self.status["device_warning"] = (
+                    "所选输出设备「%s」连续出错，已临时改用其它设备（你的选择已保留，恢复后自动切回）"
+                    % want)
+            elif dev is not None:
                 self._out_how = how
                 self.status.pop("device_warning", None)
                 return dev
-            # 配的设备现在枚举不到（拔掉了 / 改名了 / 被禁用）：绝不能默默换一个 ——
-            # 用户看到的就是「选了新设备，声音还在旧的上面」，而日志里什么都没有。
-            self.status["device_warning"] = (
-                "找不到所选输出设备「%s」，已临时改用其它设备" % want)
+            else:
+                # 配的设备现在枚举不到（拔掉了 / 改名了 / 被禁用）：绝不能默默换一个 ——
+                # 用户看到的就是「选了新设备，声音还在旧的上面」，而日志里什么都没有。
+                self.status["device_warning"] = (
+                    "找不到所选输出设备「%s」，已临时改用其它设备" % want)
         else:
             self.status.pop("device_warning", None)
         healthy = self._healthy_names()
-        real = [s for s in speakers if not is_virtual(s.name)]
+        real = [s for s in speakers if not is_virtual(s.name) and not self._is_avoided(s, "out")]
         for s in real:
             if s.name in healthy:
                 return s
@@ -592,6 +684,10 @@ class Engine:
         real.sort(key=lambda s: (0 if any(k in s.name.lower() for k in prefer) else 1))
         if real:
             return real[0]
+        if self._avoid_out is not None:
+            # 避开的设备之外一个都不剩：解除忽略重挑，避免整条链路没输出
+            self._clear_avoid()
+            return self._pick_output(cfg)
         raise RuntimeError("没有找到可用的耳机/扬声器。")
 
     # ---------- 生命周期 ----------
@@ -670,6 +766,10 @@ class Engine:
                 self._wake.clear()
                 continue
             self._set_pause(None)
+            if self._avoid_active() and self._avoid_should_clear():
+                # 被临时忽略的设备清单变了（插拔 / 重连 / 重新启用）：
+                # 解除忽略，重连时先按用户配置里的偏好再试一次
+                self._clear_avoid()
             started = time.time()
             try:
                 self._session()
@@ -698,19 +798,14 @@ class Engine:
                 # 设备失效（0x8889000a AUDCLNT_E_DEVICE_INVALIDATED、拔插、
                 # RDP 重置端点）是「当前设备再也不可用」的永久性错误：一直重试
                 # 同一对设备只会无限失败。连错 15 次（约 10 秒档坚持 2 分钟）后
-                # 清掉「记住的设备」，让 _pick_input/_pick_output 重新挑设备，
-                # 而不是永远卡在用户选中的那个坏端点上。
+                # 把当前设备记为「临时忽略」（只在本进程内存里），让 _pick_*
+                # 跳过它改挑健康设备；**绝不清空用户配置里的设备偏好**，设备恢复
+                # （清单变化）后会自动回到用户原来选的设备（v1.11.1）。
                 if same_err_streak >= 15 and backoff >= 10.0:
-                    self.log("同一设备错误反复出现 %d 次，重新挑选可行的音频设备"
-                             % same_err_streak)
-                    try:
-                        self.config.update({"input_device": "",
-                                            "output_device": "",
-                                            "input_device_id": "",
-                                            "output_device_id": ""})
-                    except Exception:
-                        pass
-                    # 清掉选择记录，让 _pick 走兜底挑健康设备
+                    self._ignore_failed_devices()
+                    self.log("同一设备错误反复出现 %d 次，临时忽略该设备并改挑可行设备"
+                             "（保留用户设备偏好）" % same_err_streak)
+                    # 清掉命中方式记录，让 _pick 重新走兜底挑健康设备
                     self._in_how = ""
                     self._out_how = ""
                     same_err_streak = 0
@@ -770,6 +865,9 @@ class Engine:
         cfg = self.config.snapshot()
         in_dev = self._pick_input(cfg)
         out_dev = self._pick_output(cfg)
+        # 记下这次实际用的设备：设备连续失效时按它记「临时忽略」
+        self._last_in = {"name": (in_dev.name or ""), "id": (getattr(in_dev, "id", "") or "")}
+        self._last_out = {"name": (out_dev.name or ""), "id": (getattr(out_dev, "id", "") or "")}
         # 没配过设备时把这次真正选中的写回配置：否则界面上两个下拉框是空的，
         # 用户看不出到底在用哪个设备；而且每次重连都可能因为「哪些设备健康」
         # 的顺序变化而换到另一个 —— 听感上就是「声音自己换了个口」。
@@ -968,7 +1066,18 @@ class Engine:
             try:
                 with _Out(out_dev, buffer_ms=deadband_ms) as pl:
                     self._publish(out_mode=pl.mode)
+                    avoid_chk = 0.0
                     while self._run and not ev.is_set():
+                        # 临时忽略的设备清单变了（插拔 / 重连 / 重新启用）→ 结束本次
+                        # 会话，让监督线程重连时用回用户配置里原来的设备（v1.11.1）
+                        if self._avoid_active():
+                            now_chk = time.time()
+                            if now_chk - avoid_chk > 1.5:
+                                avoid_chk = now_chk
+                                if self._avoid_should_clear():
+                                    self._clear_avoid()
+                                    ev.set()
+                                    break
                         # 配置变了（改「启用/直通/目标响度」等）立刻跟着变，
                         # 没变就复用上一份，避免每块 deepcopy
                         ver = self.config.version()
