@@ -1,3 +1,205 @@
+# 音频均衡器（AudioBalancer）· AI 接手须知与项目地图
+
+> 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
+> 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.7"`（对应 `update.md` 的 v1.14.7 条目）。
+>
+> **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
+> 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
+> 冲突清单见本轮变更摘要的「文档与代码不一致清单」。
+
+---
+
+## 1. 30 秒看懂
+
+| 问题 | 答案 |
+| --- | --- |
+| 解决什么 | Windows 系统级实时音频处理：从 VB-CABLE 回环采集全系统声音 → 响度均衡（BS.1770 门控 + 自动电平 + 真峰值限幅）+ 十段图形均衡 + 自动静音 + 单程序增强 → WASAPI RAW 输出到真实耳机/扬声器。顺带接管系统默认输出 |
+| 不做什么 | 不安装虚拟驱动、不写 APO、不修改 Windows 系统音量滑块（只读）、不管独占模式/ASIO 输出、不做离线音频文件批处理、不做系统提示音处理 |
+| 入口在哪 | 核心进程：`main.py:848 main()`（无窗口，托盘常驻）；UI 进程：`ui_main.py:225 run_ui()`（`--ui` 拉起）；默认界面 Qt（`ui_qt/qt_win.py`），`TK_UI=1` 回退 Tk（`gui.py`）；预设与版本：`presets.py`；配置：`config.py` |
+| 一键启动 | 双击 exe = 起核心 + 拉界面；`--minimized` = 只起核心（开机自启）；再次双击 = 单实例互斥体检测后只唤起已有界面 |
+| 外部硬依赖 | VB-CABLE 虚拟声卡；Windows 10 build ≥ 20348 才支持「程序增强」的进程级回环 |
+
+## 2. 系统模型
+
+**进程分层（核心 / UI 分离，v1.4 起）**：核心进程持有全部音频 COM、引擎、静音、设备守护与托盘；UI 进程只跑界面，拿的是状态代理，不初始化 pycaw/soundcard（避免 COM 线程模式冲突）。两进程通过状态 JSON（核心写、UI 只读）、命名事件、互斥体与共享 `config.json` 通信。
+
+```
+                     ┌────────────────── 核心进程（main.py，无窗口）──────────────────┐
+                     │ Engine(engine.py)     采集线程 → 单槽队列 → 播放线程            │
+                     │ Muter(muter.py)       会话音量 / 前台检测 / 发声列表             │
+                     │ DeviceGuard(device_guard.py)  默认输出接管                     │
+                     │ BoostManager(procloop.py)     进程级回环副本（叠加式）           │
+                     │ control_loop / watchdog / 托盘 / 版本握手(handshake.py)         │
+                     └───────────────┬───────────────────────────────┬────────────────┘
+                                     │ IPC（ipc.py）                  │ config.json（跨进程锁 + 按键合并）
+                      .audiobalancer_status.json (0.2s)              │
+                      命名事件 Global\AudioBalancer_*                │
+                                     │                               │
+                     ┌───────────────▼──────── UI 进程（--ui）────────▼────────────────┐
+                     │ ui_main.py（状态代理 / 退出事件）                                │
+                     │ ui_qt/qt_win.py → qt_pages.py（六页）→ qt_widgets/qt_extra      │
+                     │ 或 gui.py + ui_kit.py + chrome.py（TK_UI=1 回退）               │
+                     └────────────────────────────────────────────────────────────────┘
+```
+
+**音频数据流（`engine.py:982 _session()`，48 kHz / 双声道，块长 `block_ms` 默认 15 ms）**：
+
+```
+系统默认输出被守护成 CABLE 虚拟声卡
+  → CABLE 回环采集（wait_for 活动会话后开；>2 声道按 BS.775 下混到立体声）
+  → DcBlocker → GraphicEQ（十段）→ KWeighting + SlidingLUFS（测增益前响度）
+  → 程序增强副本叠加（BoostManager.take，测量之后；与主链同参数 dc2/eq2 后相加）
+  → pre_gain_db × Windows 音量曲线（volume_curve，只读系统滑块）
+  → 自动电平 desired_gain / agc_step（或直通）→ TruePeakLimiter（2ms 前瞻）
+  → ClickGuard（仅真实不连续时 2ms 淡化）→ RawPlayer（WASAPI RAW，绕过厂商 APO）→ 耳机
+```
+
+延迟约 68 ms（默认 15 ms 块；设备缓冲 = 2×块 + 6 ms，不低于 24 ms，另有 2 ms 限幅前瞻）。静音快路径：连续数字静音约 0.3 s 后跳过整条 DSP 链送零块，进出均 `reset()` 全部滤波器/测量/限幅/平滑器状态。
+
+## 3. 模块职责表
+
+| 文件 | 职责 | 关键入口 |
+| --- | --- | --- |
+| `main.py` | 核心进程入口、单实例与版本握手、托盘、控制循环、看门狗、按需拉起 UI、日志/缓存 7 天清理 | `main()` `:848`、`control_loop()` `:510`、`watchdog()` `:789`、`spawn_ui()` `:263`、`cleanup_runtime()` `:48`、`make_icon_image()` `:398` |
+| `engine.py` | 音频引擎：设备挑选/热插拔/临时忽略、采集与播放线程、AGC、音量曲线、状态发布 | `Engine` `:432`、`_session()` `:982`、`desired_gain()` `:284`、`volume_curve()` `:254`、`request_reload()` `:755`、`_align_output_volume()` `:902`、`_eq_targets()` `:481` |
+| `dsp.py` | 直流阻断、十段 peaking biquad（`GraphicEQ`）、`ClickGuard`、8 点插值 `TruePeakLimiter`、BS.775 下混 | `EQ_BANDS` `:282`、`GraphicEQ` `:296`、`TruePeakLimiter` `:464`、`downmix_to_stereo()` `:630` |
+| `loudness.py` | ITU-R BS.1770-4 K 计权 + 两级门控滑动 LUFS（默认 1 s 窗口） | `KWeighting`、`SlidingLUFS` |
+| `wasapi_raw.py` | WASAPI RAW 播放器：核对 `GetMixFormat` 后 float32 直写，失败回退共享模式 | `RawPlayer` |
+| `procloop.py` | 程序增强：Windows Application Loopback 采进程树、`BoostManager` 叠加式放大（不静音原会话）、遗留静音账恢复 | `available()` `:141`、`ProcessLoopback` `:237`、`BoostManager` `:653`、`take()` `:741`、`_desired()` `:835`、`restore_leftover_mutes()` `:508` |
+| `muter.py` | 自动静音：名单后台压低、前台恢复、单程序前台音量、发声会话峰值采集、崩溃恢复账 | `Muter` `:101`、`tick()` `:365`、`restore()` `:568`、`_meter_round()` `:314`、`_user_intent()` `:58` |
+| `device_guard.py` | 默认输出接管：用户换默认输出后接成输出设备并把默认改回 CABLE；RDP 策略下交还默认 | `DeviceGuard` `:154`、`_tick()` `:212`、`_release_for_rdp()` `:272` |
+| `session.py` | 远程桌面/控制台会话判定，供引擎、守护、静音统一使用 | `blocked()` `:112`、`should_yield()` `:129`、`console_detached()` `:90` |
+| `handshake.py` | 新旧实例版本握手与接管（文件版本资源 + PEB 命令行 + 优雅退出事件） | `decide()` `:325`、`takeover()` `:354`、`GRACEFUL_WAIT_S` `:37` |
+| `ipc.py` | 状态 JSON 原子写、命名事件、互斥体（Global / Local 作用域） | `STATUS_NAME` `:22`、`MUTEX_CORE` `:50`、`_resolve_name()` `:73`、`write_status()` `:136` |
+| `config.py` | `DEFAULTS`、归一化、跨进程文件锁、按键合并、损坏隔离、`config_dir()` 探测、会话隔离文件名 | `DEFAULTS` `:39`、`config_dir()` `:336`、`scoped_artifact_path()` `:430`、`_file_lock()` `:440`、`Config.load()` `:536`、`Config.save()` `:670` |
+| `autostart.py` | 开机自启注册表读写与便携路径自愈 `repair()` | `repair()`、`is_enabled()` |
+| `procdesc.py` | 进程名 → exe 文件说明（退回 ProductName / 目录名），内存缓存 + 磁盘缓存 | `describe()` |
+| `presets.py` | 两套界面共享纯数据：`VERSION`、`LOUD_PRESETS`、`EQ_PRESETS`、`EQ_PRESET_MAP`、`EQ_BAND_LABELS` | `:13` 起 |
+| `ui_main.py` | UI 进程入口，状态代理、命令队列、配置 mtime 轮询，默认拉 Qt、`TK_UI=1` 回退 Tk | `run_ui()` `:225`、`_watch_status()` `:108` |
+| `ui_qt/` | 默认 Qt 界面：`qt_win`（主窗口/六页导航）、`qt_pages`（六页）、`qt_widgets`/`qt_extra`（控件/EQ 曲线/推子）、`qt_theme`（三套皮肤×明暗）、`qt_backdrop`（壁纸模糊） | `qt_win.py:33 NAV`、`_poll()` `:517`、`_poll_config()` `:591`、`_update_logo()` `:368` |
+| `gui.py` / `ui_kit.py` / `theme.py` / `chrome.py` | Tk 回退界面（非默认）：自绘卡片/控件、亚克力与 DWM 着色、去系统标题栏保留原生拖动 | `gui.py`（`TK_UI=1`）、`chrome.py` |
+| `verify_*.py` | 21 个回归/自检脚本（见 §8），不参与打包 | 各文件 main |
+| `音频均衡器.spec` | PyInstaller onefile 打包：从 `presets.py` 读版本打进资源、显式列 `ui_qt.*`、`upx=False` | `:13`、`hiddenimports` |
+
+## 4. 关键不变量（改代码前必须看）
+
+| 不变量（一句话） | 代码位置 |
+| --- | --- |
+| 测量必须在增益前、EQ 后：音量滑块与 `pre_gain_db` 不参与 LUFS，AGC 闭环才稳定；EQ 在测量前才不会「一开 EQ 就变小」 | `engine.py:982 _session()`、`engine.py:284 desired_gain()` |
+| 程序增强副本在 LUFS 测量**之后**叠加、不静音原会话，并用短时归一化互相关求块偏移与极性（置信不足宁可不叠加）；加在测量前会被 AGC 抵消 | `engine.py:1320` 附近 `boost.take(main_ref)`、`procloop.py:741 take()` |
+| RAW 播放前必须解析 `WAVEFORMATEX(TENSIBLE)`（`_pack_=1`）核对 float32/双声道/48k，不匹配就回退共享模式 | `wasapi_raw.py` |
+| 回环采集必须等端点有活动会话才打开，断链后自动重开 | `engine.py:209 endpoint_has_active_session()`、`engine.py:982 capture()` |
+| 每场 `_session()` 新建停止 `Event`，`request_reload()` 必须同时置 `_stop` 与 `_wake`，否则 10 s 退避期内的换设备请求会被吞 | `engine.py:982`、`engine.py:755 request_reload()`、`engine.py:797 _supervise()` |
+| 音频线程异常必须写 `_thread_error` 再抛出，禁止吞异常导致「界面显示运行中却全程静音」 | `engine.py:1080` 附近 `capture()` / `playback()` 的 `except` |
+| `Config.save()` 无脏键不写盘；写盘时按 `_dirty_keys` + `_dirty_base` 合并，仅 `force=True` 可无条件覆盖，且写盘期间版本变化就不改内存 | `config.py:670 save()` |
+| 跨进程写 `config.json` 必须持 `config.json.lock`（`msvcrt.locking`）并原子替换；`config_dir()` 探测探针按 pid 命名 | `config.py:440 _file_lock()`、`config.py:336 config_dir()` |
+| `local_primary` 下非本机会话核心直接退出、不抢全局锁；`independent` 下互斥量/事件与状态/配置/静音账按 `.session<N>` 隔离，但 `session_policy` 全局开关始终读主 `config.json` | `main.py:848 main()`、`session.py:129 should_yield()`、`ipc.py:73 _resolve_name()`、`config.py:413 session_suffix()` |
+| 新实例启动抢锁前先版本握手；同会话同版本只唤醒界面不强杀，接管先发 PID 专属优雅退出事件、6 s 未退才强杀，权限不足则放弃本次启动 | `handshake.py:325 decide()` / `:354 takeover()` |
+| 自动静音只还原自己真正改过的会话：`_orig` 记 `(原音量, pid, 进程名)`，`0` 不能当首次接管的原值，用户手动 0 是合法意图 | `muter.py:58 _user_intent()` / `:69 _user_vol()` / `:281 _orig_key()` |
+| COM 会话对象属于创建它的线程；退出还原要在控制线程或新线程重新枚举后执行，禁止主线程跨线程调用 | `main.py` `finally` 分支、`muter.py:568 restore(rebind=...)` |
+| 常驻 daemon 线程必须有外层异常隔离，读跨进程状态文件的字段一律做类型兜底 | `ui_main.py:108 _watch_status()`、`ui_qt/qt_pages.py` `_st_str/_st_list` |
+| 所有短 TTL 缓存（会话检测、进程说明）用 `time.monotonic()`，不用墙钟 | `session.py:90 console_detached()`、`procdesc.py` |
+| 配置目录可写探测改 `config_dir()`，`app_dir()` 不动（找 `main.py`、`icon.ico`、日志仍依赖 exe 目录） | `config.py:327 app_dir()` / `:336 config_dir()` |
+
+## 5. 常见坑（现象 → 原因 → 怎么避免）
+
+| 现象 | 原因 | 怎么避免 |
+| --- | --- | --- |
+| 「装好了没声音」 | `CABLE Input` 与 `CABLE In 16ch` 是两个端点，选错监听空端点；或回环在端点空闲时打开后永远只采到静音 | 无配置时优先 `device_guard.current_default()`；等有活动会话再开采集；界面看「实际输出：X（RAW/共享）」与日志「音频输出设备：」 |
+| 换设备后仍从旧设备出声 | 旧会话残留线程复活；或退出退避期吞掉重载请求；或配置自动写回覆盖用户选择 | 每场新建停止事件；`request_reload()` 同时置 `_wake`；用户当面点选走 `force=True`；`EV_RELOAD` 进入分支后无条件 `config.load()` |
+| 声音「刺啦」/ 咔哒 | 设备缓冲低于 2×块 +6 ms 导致 WASAPI 补静音；或静音恢复时未 reset 平滑器/滤波器 | 保持自动缓冲；静音快路径进出口 `reset()` 全部状态；`ClickGuard` 只在真实不连续处淡化 |
+| 启动 / 静音恢复瞬间「先大一下」 | 升温期把 desired 强制 0 或 gain 归零，0.4 s 后突然压下来 | 升温期只压不提 `min(0.0, desired)`，恢复时 `gain = min(0, gain)` 并置 `fresh` |
+| 静音名单程序切前台仍无声 | 把「我们压下去的 0」记成原音量；会话重建后旧标识匹配不上 | `_user_vol()` 只兜首次接管的歧义 0；`_user_intent()` 允许用户手动 0；`mute_state.json` 的 `pressed` 区分压低态；`_orig_key()` 按 pid+进程名迁移 |
+| 托盘拉起 UI 在沙箱失败、真机正常 | 沙箱窗口站/令牌上下文差异，PyInstaller onefile 父子标记污染 | 真机已验证正常；`_clean_pyi_env()` + `ShellExecuteW` 为主路径；不要在沙箱里复现结论当作代码缺陷 |
+| 配置「改了重启又变回去」 | 键名写错进了 `unknown_keys`；或两进程整份快照互相覆盖 | 查日志 warning 与 `Config.unknown_keys`；按脏键合并 + 跨进程锁 |
+| 远程桌面里本机失去声音 / 界面跑到远程 | 跨会话抢 `Global\` 互斥量 | 默认 `local_primary` 在远程会话直接退出；需要两边各跑一套时选 `independent` |
+| 按钮中文上下被裁 | QSS padding 与固定高度不匹配 | 按钮高度 ≥ 字体行高 + 上下 padding + 4；改 QSS 时同步检查 `setFixedHeight` |
+| 切主题后部分文字颜色不刷新 | 动态 `tint()` 的文字没设 `_fg_key` | 统一用 `_lbl` / `refresh_labels()`，动态 tint 时同步 `_fg_key` |
+
+## 6. 配置与状态文件
+
+配置目录 `config_dir()`（`config.py:336`）：**exe 同目录可写就用同目录（便携），否则回落 `%APPDATA%\AudioBalancer`**；`independent` 且非本机会话时，除 `session_policy` 全局开关与主 `config.json` 外，其余文件按 `config.scoped_artifact_path()` 加 `.session<N>` 后缀（`config.py:413`）。
+
+| 文件 | 写方 / 读方 | 损坏或回落行为 |
+| --- | --- | --- |
+| `config.json` | 核心 + UI 双方写（`_file_lock` + 按键合并），双方读 | JSON 坏/顶层非 dict → `_quarantine()` 备份 `config.json.corrupt-<时间>.bak` 并回落 `DEFAULTS`，界面脚注提示；`NaN`/`Infinity` 与非法规整值标脏标 forced，下次任何保存时清掉；未知键保留并记 `unknown_keys` warning，仅 `_OBSOLETE_KEYS` 落盘时清理 |
+| `config.json.lock` | `config._file_lock()` | 不存在则 `a+b` 重建；启动 `cleanup_runtime()` 只删超 7 天陈旧锁 |
+| `mute_state.json`（`{"volumes":...,"pressed":[...]}`） | `Muter` 写、核心/UI 读 | 以已写内容为底合并，不整份覆盖；损坏/缺失回落空账；`pressed` 用于区分我们压的 0 与用户手动 0（v1.14.0） |
+| `boost_mute_state.json` | `procloop.py` 写、启动时 `restore_leftover_mutes()` 读 | 仅用于还原 ≤v1.11.1 遗留的会话静音；当前 v1.12.0 叠加式实现不再静音原会话，正常收工会清空 |
+| `procdesc_cache.json` | `procdesc.py` 写（≤5 分钟一次）、UI 读 | 缺失/损坏忽略，回落现场查询 |
+| `.audiobalancer_status.json` | 核心 `ipc.write_status()` 每 0.2 s 原子写（内容不变不写）、UI 只读 | 瞬态可删；字段类型做 `_st_str/_st_list/_st_int` 兜底；Qt 判活 `status_age()>15` 且过 12 s 启动宽限即退出界面 |
+| `音频均衡器.log`（及 `.log.1/.2/.3`、`ui_qt_error.log`） | `main.log()` / Qt 启动失败日志 | >1 MB 轮转 `.log.1`；`cleanup_runtime(7)` 启动与每 24 h 清超 7 天的旧轮转与 `ui_qt_error.log`、陈旧 `.lock`；当前日志永不删 |
+
+## 7. 怎么扩展
+
+| 扩展点 | 固定接点 |
+| --- | --- |
+| 新增响度预设 | `presets.py:LOUD_PRESETS` 加 `(名称, 参数字典, 说明)`；`PRESET_KEYS` 决定手动微调何时跳到「自定义」。两套界面共享，不要改 UI 内表 |
+| 新增 EQ 预设 / 程序音效选项 | `presets.py:EQ_PRESETS` 加 `(名称, 10 段 dB 表, 说明)`；`EQ_PRESET_MAP` 与 `EFFECT_CHOICES` 自动派生；`config._norm_effect_map()` 校验只认 spec 非 None 的预设 |
+| 新增静音名单默认程序 / 中文备注 | `config.py:DEFAULTS["mute_games"]` 与 `["mute_note_map"]`；`Config.load()` 会把默认备注铺底、磁盘已有键（含显式空串）覆盖 |
+| 新增单程序增强默认项 | `config.py:DEFAULTS["program_boost_map"]`（100..150 小写进程名）与 `["program_effect_map"]` |
+| 新增配置项 | `config.py:DEFAULTS` + 必要时 `_norm_*` 归一化；**不要**写进 `_OBSOLETE_KEYS`；需要随会话隔离则走 `scoped_artifact_path()` |
+| 新增 Qt 界面页 | `ui_qt/qt_pages.py` 加 `Page` 子类（实现 `sync(st)` / `sync_from_config()` / `refresh_theme()`），在 `ui_qt/qt_win.py:33 NAV` 注册六元组条目并加进 `pages`；同步更新 `verify_qt_ui.py` 的导航/页数断言 |
+| 新增 DSP 环节 | `engine.py:_session()` 的 `playback()` 内按 §2 顺序插入，同步检查静音快路径进出两处的 `reset()` 与并行链 `dc2/eq2` |
+| 新增打包依赖 | `音频均衡器.spec` 的 `hiddenimports` / `datas`；Qt 子模块必须显式列出，`upx=False` 不要改回 |
+
+## 8. 怎么验证
+
+环境：Windows、Python 3，依赖 `numpy soundcard pycaw comtypes psutil pystray Pillow PySide6 pyinstaller`。
+
+```bash
+# 1) 语法与静态守卫（改 engine.py 后必跑）
+python -m py_compile *.py ui_qt/*.py
+python verify_engine.py            # AST 守卫：变量遮蔽/吞异常
+# 2) 逻辑与 DSP 回归（不连真实设备）
+python verify_loudness.py          # 门控测量 vs 参考实现
+python verify_limiter.py           # 真峰值天花板、块边界
+python verify_agc.py && python verify_agc_limit.py && python verify_gainstart.py
+python verify_eq.py                # 十段 EQ 频响/平滑/界面
+python verify_preset.py && python verify_program_boost.py
+python verify_persist.py           # 配置持久化、静音恢复、归一化（覆盖面最广）
+python verify_rdp.py && python verify_scope.py && python verify_version_handshake.py
+python verify_device_switch.py && python verify_watchdog.py && python verify_spawn_ui_145.py
+# 3) 界面与端到端
+python verify_qt_ui.py             # Qt 六页与配置绑定（离屏）
+python verify_procs_list.py && python verify_mute_ui_192.py && python verify_chrome.py
+python verify_audio.py             # RAW 格式/失真/增益端到端（需音频设备）
+# 4) 打包与部署（必须 --clean，否则秒过不更新 exe）
+python -m PyInstaller 音频均衡器.spec --noconfirm --clean
+# 先停旧核心进程，再把 dist/音频均衡器.exe 复制到上级目录
+```
+
+> 旧版 PROJECT.md 提到的 `_ui_audit.py` / `_audit_buttons.py` / `_probe_qt.py` / `_stress_ui.py` /
+> `_audit_qt_layout.py` / `_shot_*.py` 等诊断脚本**当前仓库中不存在**，不要再按旧文档执行；
+> 以仓库实际存在的 `verify_*.py` 为准。真机部署要点：先停旧进程、确认托盘与双击拉起 UI、
+> 关窗后音频继续、退出后静音名单原音量还原。
+
+## 9. 已知边界与未验证项
+
+**已知边界（设计如此）**：
+- 独占模式 / ASIO 输出的程序绕过系统混音器，无法处理；依赖 VB-CABLE 虚拟声卡。
+- 程序增强需要 Windows build ≥ 20348；不支持时自动降级不生效。`BOOST_MAX=150%`。
+- 两块同名输出设备在下拉框里外观相同，只能选到第一个（ID 兜底只在名字变了时起作用）。
+- 十段 EQ 为固定频点、固定 Q≈1.41，不支持自定义频率/Q，也不做对数频率轴频谱曲线。
+- 沙箱内托盘拉起 UI 会失败（窗口站/令牌上下文差异），真机已验证正常；**不要把沙箱失败记为代码缺陷**。
+
+**未验证 / 环境受限（不要写成通过）**：
+- 附录中记录的 CPU/THD/延迟/逐块误差数值来自 v1.7–v1.10 时代的历史测量，当前 v1.14.x 未在本次文档核对中重测。
+- 真机 7×24 小时长稳、跨天休眠唤醒与多设备热插拔组合场景：未在本次核对中运行，标「待验证」。
+- 远程桌面 `independent` 模式双会话同时发声、程序增强在真实游戏中的互相关对齐成功率：依赖具体环境，标「待验证」。
+
+---
+
+# 附录：原《项目组成》全文（v1.4–v1.10.21 历史设计文档与逐版本补记，原文保留）
+
+> 以下章节编号属于原始文档，与正文 §1–§9 无关。其中关于「程序增强静音原会话」
+> （v1.10.16 补记）、「设备失效清空用户偏好」（v1.11.0 补记）、「窗口最小 940×790」等描述
+> 已被 v1.11.1 / v1.12.0 / v1.10.1 之后的变更取代；验证脚本清单亦已过时。
+> 保留原文只为追溯设计过程与回归依据，判断当前行为请以正文与代码为准。
+
+---
+
 # 音频均衡器 · 项目组成
 
 一个常驻托盘的 Windows 音频工具：**响度均衡 + 十段频率均衡 + 自动静音 + 程序增强**，一个程序、一个托盘、一个界面。
