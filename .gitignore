@@ -27,3 +27,5 @@ config.json
 # 运行现场：程序识别缓存 / 静音状态（含本机路径，绝不入库）
 procdesc_cache.json
 mute_state.json
+# 示范音频缓存（v1.14.9 起首次点「示范」时在配置目录生成，不入库）
+demo_audio_v*.wav

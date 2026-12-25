@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QFont, QLinearGradient, QPainter, QPainterPath, QPen
@@ -89,6 +90,180 @@ class FloatStepper(NumberStepper):
             return int(round(v * self._scale))
         except (TypeError, ValueError, OverflowError):
             return self._value
+
+
+class PercentSlider(QWidget):
+    """百分比滑块（0–100%）：拖动、点击、滚轮、左右键都能调，右侧显示百分比。
+
+    v1.14.9 用于「输出设备音量」：改完松手写回配置并让核心把输出端点的
+    系统音量设为该值。自绘（轨道 + 已填段 + 圆手柄 + 数值），颜色全部取
+    THEME.p，换皮肤 / 明暗自动跟随；拖动期间按 _THROTTLE 节流上报，
+    松手强制补报最后值，既不刷爆写盘、又能在拖动途中实时听到变化。
+    """
+
+    fChanged = Signal(float)
+    _THROTTLE = 0.12          # 拖动中两次上报的最小间隔（秒）
+
+    def __init__(self, value: float = 30.0, minimum: float = 2.0,
+                 maximum: float = 100.0, step: float = 1.0,
+                 width: int = 240, parent=None):
+        super().__init__(parent)
+        self.lo = float(minimum)
+        self.hi = float(maximum)
+        self.step = max(0.01, float(step))
+        self._v = self._snap(float(value))
+        self._last_emit_v = self._v
+        self._last_emit_t = 0.0
+        self._drag = False
+        self._hover = False
+        self.setFixedSize(int(width), 30)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+
+    # ---------- 数值 ----------
+    def _snap(self, v: float) -> float:
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            v = self.lo
+        if not math.isfinite(v):
+            v = self.lo
+        v = min(max(v, self.lo), self.hi)
+        if self.step > 0:
+            v = round((v - self.lo) / self.step) * self.step + self.lo
+        return round(min(max(v, self.lo), self.hi), 4)
+
+    def fvalue(self) -> float:
+        return self._v
+
+    def setFValue(self, v: float, emit: bool = False) -> None:
+        nv = self._snap(v)
+        if abs(nv - self._v) < 1e-9:
+            return
+        self._v = nv
+        self.update()
+        if emit:
+            self._emit(force=True)
+
+    # ---------- 几何 ----------
+    def _track_span(self) -> tuple[float, float]:
+        # 右侧留 46px 显示「100%」；手柄半径 7，左右各留 8px 不外溢
+        x0 = 8.0
+        x1 = max(x0 + 20.0, self.width() - 46.0)
+        return x0, x1
+
+    def _value_at(self, x: float) -> float:
+        x0, x1 = self._track_span()
+        ratio = (float(x) - x0) / max(1.0, x1 - x0)
+        ratio = min(max(ratio, 0.0), 1.0)
+        return self._snap(self.lo + ratio * (self.hi - self.lo))
+
+    # ---------- 上报（节流） ----------
+    def _emit(self, force: bool = False) -> None:
+        if abs(self._v - self._last_emit_v) < 1e-9:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_emit_t < self._THROTTLE:
+            return
+        self._last_emit_t = now
+        self._last_emit_v = self._v
+        self.fChanged.emit(self._v)
+
+    # ---------- 交互 ----------
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = True
+            self.setFValue(self._value_at(e.position().x()))
+            self._emit(force=True)
+            self.update()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag:
+            self.setFValue(self._value_at(e.position().x()))
+            self._emit(force=False)
+            e.accept()
+            return
+        hov = 0 <= e.position().x() <= self.width()
+        if hov != self._hover:
+            self._hover = hov
+            self.update()
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._drag:
+            self._drag = False
+            self._emit(force=True)          # 松手补报节流期间的最后值
+            self.update()
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def wheelEvent(self, e):
+        dy = e.angleDelta().y()
+        if dy:
+            self.setFValue(self._v + (self.step if dy > 0 else -self.step))
+            self._emit(force=True)
+            e.accept()
+            return
+        super().wheelEvent(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Left:
+            self.setFValue(self._v - self.step)
+            self._emit(force=True)
+            e.accept()
+            return
+        if e.key() == Qt.Key_Right:
+            self.setFValue(self._v + self.step)
+            self._emit(force=True)
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    # ---------- 绘制 ----------
+    def refresh_theme(self) -> None:
+        self.update()
+
+    def paintEvent(self, e):
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        x0, x1 = self._track_span()
+        cy = self.height() / 2.0
+        ratio = (self._v - self.lo) / max(1e-9, self.hi - self.lo)
+        cx = x0 + (x1 - x0) * min(max(ratio, 0.0), 1.0)
+
+        # 轨道：底槽 + 已填段（圆角细条）
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(qc(p.text, 0.16))
+        painter.drawRoundedRect(QRectF(x0, cy - 2.0, x1 - x0, 4.0), 2.0, 2.0)
+        painter.setBrush(qc(p.accent, 0.92 if (self._drag or self._hover) else 0.82))
+        painter.drawRoundedRect(QRectF(x0, cy - 2.0, max(0.0, cx - x0), 4.0), 2.0, 2.0)
+
+        # 手柄：实心强调色圆 + 一圈淡光晕（悬停/拖动时更明显）
+        if self._drag or self._hover:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(qc(p.accent, 0.20))
+            painter.drawEllipse(QPointF(cx, cy), 11.0, 11.0)
+        painter.setPen(QPen(qc(p.card if p.card_alpha >= 0.5 else "#FFFFFF", 0.85), 1.6))
+        painter.setBrush(qc(p.accent, 1.0))
+        painter.drawEllipse(QPointF(cx, cy), 7.0, 7.0)
+
+        # 右侧百分比数值
+        painter.setFont(_font(11))
+        painter.setPen(QPen(qc(p.text, 0.92)))
+        painter.drawText(QRectF(x1 + 8.0, 0, self.width() - x1 - 10.0, self.height()),
+                         Qt.AlignRight | Qt.AlignVCenter, "%.0f%%" % self._v)
+        painter.end()
 
 
 class LevelMeter(QWidget):

@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.8"`（对应 `update.md` 的 v1.14.8 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.9"`（对应 `update.md` 的 v1.14.9 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
@@ -62,7 +62,7 @@
 | 文件 | 职责 | 关键入口 |
 | --- | --- | --- |
 | `main.py` | 核心进程入口、单实例与版本握手、托盘、控制循环、看门狗、按需拉起 UI、日志/缓存 7 天清理 | `main()` `:848`、`control_loop()` `:510`、`watchdog()` `:789`、`spawn_ui()` `:263`、`cleanup_runtime()` `:48`、`make_icon_image()` `:398` |
-| `engine.py` | 音频引擎：设备挑选/热插拔/临时忽略、采集与播放线程、AGC、音量曲线、状态发布 | `Engine` `:432`、`_session()` `:982`、`desired_gain()` `:284`、`volume_curve()` `:254`、`request_reload()` `:755`、`_align_output_volume()` `:902`、`_eq_targets()` `:481` |
+| `engine.py` | 音频引擎：设备挑选/热插拔/临时忽略、采集与播放线程、AGC、音量曲线、状态发布、输出端点系统音量设置 | `Engine` `:504`、`_session()` `:1004`、`desired_gain()` `:284`、`volume_curve()` `:254`、`request_reload()` `:827`、`_align_output_volume()` `:974`、`find_render_endpoint()` `:432`、`set_output_endpoint_volume()` `:462`、`_eq_targets()` `:553` |
 | `dsp.py` | 直流阻断、十段 peaking biquad（`GraphicEQ`）、`ClickGuard`、8 点插值 `TruePeakLimiter`、BS.775 下混 | `EQ_BANDS` `:282`、`GraphicEQ` `:296`、`TruePeakLimiter` `:464`、`downmix_to_stereo()` `:630` |
 | `loudness.py` | ITU-R BS.1770-4 K 计权 + 两级门控滑动 LUFS（默认 1 s 窗口） | `KWeighting`、`SlidingLUFS` |
 | `wasapi_raw.py` | WASAPI RAW 播放器：核对 `GetMixFormat` 后 float32 直写，失败回退共享模式 | `RawPlayer` |
@@ -76,10 +76,11 @@
 | `autostart.py` | 开机自启注册表读写与便携路径自愈 `repair()` | `repair()`、`is_enabled()` |
 | `procdesc.py` | 进程名 → exe 文件说明（退回 ProductName / 目录名），内存缓存 + 磁盘缓存 | `describe()` |
 | `presets.py` | 两套界面共享纯数据：`VERSION`、`LOUD_PRESETS`、`EQ_PRESETS`、`EQ_PRESET_MAP`、`EQ_BAND_LABELS` | `:13` 起 |
+| `demo_audio.py` | 内置示范音频（v1.14.9）：numpy 合成约 9.6 秒 C 大调柔和琶音旋律（钢琴风 + 弦乐感 pad），48 kHz/16-bit/立体声、峰值约 -9.9 dBFS；缓存 `config_dir()/demo_audio_v1.wav`（写不进回落临时目录）；`ensure_demo_wav()` 只生成文件，播放由 UI 的 winsound 负责 | `build_demo_samples()` `:88`、`ensure_demo_wav()` `:174`、`default_demo_wav_path()` `:162`、`duration_ms()` `:84` |
 | `ui_main.py` | UI 进程入口，状态代理、命令队列、配置 mtime 轮询，默认拉 Qt、`TK_UI=1` 回退 Tk | `run_ui()` `:225`、`_watch_status()` `:108` |
 | `ui_qt/` | 默认 Qt 界面：`qt_win`（主窗口/六页导航）、`qt_pages`（六页）、`qt_widgets`/`qt_extra`（控件/EQ 曲线/推子）、`qt_theme`（三套皮肤×明暗）、`qt_backdrop`（壁纸模糊） | `qt_win.py:33 NAV`、`_poll()` `:517`、`_poll_config()` `:591`、`_update_logo()` `:368` |
 | `gui.py` / `ui_kit.py` / `theme.py` / `chrome.py` | Tk 回退界面（非默认）：自绘卡片/控件、亚克力与 DWM 着色、去系统标题栏保留原生拖动 | `gui.py`（`TK_UI=1`）、`chrome.py` |
-| `verify_*.py` | 21 个回归/自检脚本（见 §8），不参与打包 | 各文件 main |
+| `verify_*.py` | 22 个回归/自检脚本（见 §8），不参与打包 | 各文件 main |
 | `音频均衡器.spec` | PyInstaller onedir 打包（v1.14.8 起）：`EXE(exclude_binaries=True)` + `COLLECT(contents_directory="_internal")`，从 `presets.py` 读版本打进资源、显式列 `ui_qt.*`、`upx=False` | `:13`、`hiddenimports` |
 
 ## 4. 关键不变量（改代码前必须看）
@@ -101,6 +102,7 @@
 | 常驻 daemon 线程必须有外层异常隔离，读跨进程状态文件的字段一律做类型兜底 | `ui_main.py:108 _watch_status()`、`ui_qt/qt_pages.py` `_st_str/_st_list` |
 | 所有短 TTL 缓存（会话检测、进程说明）用 `time.monotonic()`，不用墙钟 | `session.py:90 console_detached()`、`procdesc.py` |
 | 配置目录可写探测改 `config_dir()`，`app_dir()` 不动（找 `main.py`、`icon.ico`、日志仍依赖 exe 目录） | `config.py:327 app_dir()` / `:336 config_dir()` |
+| 输出端点系统音量只由核心进程的 `set_output_endpoint_volume()` 改（UI 不初始化音频 COM）：建会话/切设备走 `_align_output_volume`（目标 `output_volume`，`align_output_volume` 开关管是否自动改），手动滑块走 `EV_OUT_VOL` 事件；核心处理该事件时直接读磁盘 `output_volume`、不调 `config.load()`（会吞待重连项的 before/after 比较）；`output_volume` 不进热重载 `keys`（否则拖动会反复重连链路） | `engine.py:462 set_output_endpoint_volume()`、`engine.py:974 _align_output_volume()`、`main.py` EV_OUT_VOL 分支、`Config.load()` 归一化 |
 
 ## 5. 常见坑（现象 → 原因 → 怎么避免）
 
@@ -117,6 +119,9 @@
 | 远程桌面里本机失去声音 / 界面跑到远程 | 跨会话抢 `Global\` 互斥量 | 默认 `local_primary` 在远程会话直接退出；需要两边各跑一套时选 `independent` |
 | 按钮中文上下被裁 | QSS padding 与固定高度不匹配 | 按钮高度 ≥ 字体行高 + 上下 padding + 4；改 QSS 时同步检查 `setFixedHeight` |
 | 切主题后部分文字颜色不刷新 | 动态 `tint()` 的文字没设 `_fg_key` | 统一用 `_lbl` / `refresh_labels()`，动态 tint 时同步 `_fg_key` |
+| 拖完「输出设备音量」滑块没生效 / 音量被拉回去 | 只 `cfg.set` 不落盘，核心读不到新值；或在核心事件分支里调了 `config.load()` 把别的待重载项提前吃进内存，热重载 before/after 比较看不到变化；或把 `output_volume` 加进热重载 `keys` 导致每次拖动都重连链路 | UI 回调 `cfg.set(force=True)` + `save_now()` + `ipc.set_event(ipc.EV_OUT_VOL)`；核心直接读磁盘 `output_volume`；`output_volume` 不加入 `keys` |
+| 点「示范」听不到均衡/EQ 处理效果 | winsound 走系统默认输出；默认被手动改到耳机等物理设备时，示范音频绕过 CABLE → 引擎 → 输出设备这条链 | 确认系统默认输出是 CABLE（自动接管会维持）；说明文字已注明走整条处理链 |
+| 更新旋律/参数后用户仍听到旧示范音频 | 缓存文件 `config_dir()/demo_audio_v1.wav` 复用旧文件 | 改内容时把 `demo_audio.py` 的 `FILE_NAME` 版本号递增（`demo_audio_v2.wav`） |
 
 ## 6. 配置与状态文件
 
@@ -131,6 +136,7 @@
 | `procdesc_cache.json` | `procdesc.py` 写（≤5 分钟一次）、UI 读 | 缺失/损坏忽略，回落现场查询 |
 | `.audiobalancer_status.json` | 核心 `ipc.write_status()` 每 0.2 s 原子写（内容不变不写）、UI 只读 | 瞬态可删；字段类型做 `_st_str/_st_list/_st_int` 兜底；Qt 判活 `status_age()>15` 且过 12 s 启动宽限即退出界面 |
 | `音频均衡器.log`（及 `.log.1/.2/.3`、`ui_qt_error.log`） | `main.log()` / Qt 启动失败日志 | >1 MB 轮转 `.log.1`；`cleanup_runtime(7)` 启动与每 24 h 清超 7 天的旧轮转与 `ui_qt_error.log`、陈旧 `.lock`；当前日志永不删 |
+| `demo_audio_v1.wav` | `demo_audio.ensure_demo_wav()` 首次点「示范」时生成（约 1.8 MB，48 kHz/16-bit/立体声）；只读目录回落临时目录；`.gitignore` 已忽略 | 缺失/过小（≤4096 字节）时重新合成；升级旋律时把 `FILE_NAME` 版本号递增，不原地覆盖旧文件 |
 
 ## 7. 怎么扩展
 
@@ -162,6 +168,7 @@ python verify_preset.py && python verify_program_boost.py
 python verify_persist.py           # 配置持久化、静音恢复、归一化（覆盖面最广）
 python verify_rdp.py && python verify_scope.py && python verify_version_handshake.py
 python verify_device_switch.py && python verify_watchdog.py && python verify_spawn_ui_145.py
+python verify_demo_audio.py        # 示范音频波形/主音/WAV 往返/缓存（v1.14.9）
 # 3) 界面与端到端
 python verify_qt_ui.py             # Qt 六页与配置绑定（离屏）
 python verify_procs_list.py && python verify_mute_ui_192.py && python verify_chrome.py
@@ -186,6 +193,7 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 十段 EQ 为固定频点、固定 Q≈1.41，不支持自定义频率/Q，也不做对数频率轴频谱曲线。
 - 沙箱内托盘拉起 UI 会失败（窗口站/令牌上下文差异），真机已验证正常；**不要把沙箱失败记为代码缺陷**。
 - **onedir 分发（v1.14.8）**：`音频均衡器.exe` 必须与同级 `_internal\` 一起部署/移动，单独拷走 exe 不能运行；核心经 `sys.executable` 拉起 UI（`main.py:284`），`app_dir()`/`config_dir()` 取 exe 所在目录（不是 `_internal\`），`icon.ico` 在 `_internal\`。未做代码签名与多版本 Windows 矩阵实测。
+- **示范音频（v1.14.9）**：内置旋律为合成片段（约 9.6 秒，固定内容），不支持导入自定义音频；首次点「示范」会在配置目录生成 `demo_audio_v1.wav`（约 1.8 MB，`.gitignore` 已忽略）。自动化回归只校验生成波形/文件与按钮回调（mock winsound，不真出声），真实听感在真机点按钮验证。
 
 **未验证 / 环境受限（不要写成通过）**：
 - 附录中记录的 CPU/THD/延迟/逐块误差数值来自 v1.7–v1.10 时代的历史测量，当前 v1.14.x 未在本次文档核对中重测。

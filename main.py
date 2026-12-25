@@ -542,6 +542,7 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
     local_scope = config.get("session_policy", "local_primary") == "independent"
     rescan_evt = ipc.create_event(ipc.EV_RESCAN, local=local_scope)   # 界面点「重新扫描」用
     reload_evt = ipc.create_event(ipc.EV_RELOAD, local=local_scope)   # 界面换了设备/缓冲，要求立刻重连
+    outvol_evt = ipc.create_event(ipc.EV_OUT_VOL, local=local_scope)  # 界面改了「输出设备音量」滑块
     k32 = ctypes.windll.kernel32
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
     k32.WaitForSingleObject.restype = ctypes.c_uint
@@ -693,6 +694,35 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 elif wake:
                     log("界面请求重连音频链路（设备项没有变化）")
                     engine.request_reload()
+
+            # 2.5) 输出设备音量：界面拖完「输出设备音量」滑块后立刻应用（不重连链路）。
+            #      直接从磁盘读 output_volume：界面先 save_now 再发事件，磁盘是最新
+            #      值；不能在这里 config.load()，否则会把别的待重载项提前吃进内存，
+            #      上面 2) 块的 before/after 比较就看不到变化，那次重连会被吞掉。
+            if outvol_evt and k32.WaitForSingleObject(outvol_evt, 0) == 0:
+                import json as _json
+                tgt = config.get("output_volume", 0.30)
+                try:
+                    with open(config.path, "r", encoding="utf-8-sig") as _f:
+                        _disk = _json.load(_f)
+                    if isinstance(_disk, dict) and "output_volume" in _disk:
+                        tgt = _disk["output_volume"]
+                except Exception:
+                    pass
+                try:
+                    tgt = max(0.02, min(1.0, float(tgt)))
+                except (TypeError, ValueError):
+                    tgt = 0.30
+                ok, prev, was_muted, err = engine.set_output_endpoint_volume(
+                    (config.get("output_device", "") or "").strip(),
+                    (config.get("output_device_id", "") or "").strip(), tgt)
+                if ok:
+                    if abs(prev - tgt) >= 1e-3 or was_muted:
+                        log("输出设备音量按设定改为 %d%%（原 %d%%%s）"
+                            % (round(tgt * 100), round(prev * 100),
+                               "，原为静音" if was_muted else ""))
+                else:
+                    log("应用输出设备音量失败：%s" % (err or "未知原因"))
 
             # 3) 设备列表给 UI 用（UI 进程不再自己初始化音频 COM）
             now = time.time()

@@ -202,6 +202,102 @@ def main():
     check("换设备清掉端点 ID", cfg.get("output_device_id") == "",
           cfg.get("output_device_id"))
 
+    # 输出设备音量滑块（v1.14.9）：写配置并立即落盘 → 核心按它改输出端点
+    from ui_qt.qt_extra import PercentSlider as _PS
+    from PySide6.QtCore import QPoint as _QP
+    check("输出设备音量默认 30%", abs(dev.sl_outvol.fvalue() - 30.0) < 1e-6,
+          dev.sl_outvol.fvalue())
+    dev.sl_outvol.setFValue(45, emit=True)
+    check("滑块设 45% 写进配置", abs(float(cfg.get("output_volume")) - 0.45) < 1e-6,
+          cfg.get("output_volume"))
+    _re = config_mod.Config(path=cfg.path)
+    check("output_volume 已立即落盘（重读仍是 0.45）",
+          abs(float(_re.get("output_volume")) - 0.45) < 1e-6, _re.get("output_volume"))
+    dev._on_outvol(63)
+    check("回调写配置 0.63", abs(float(cfg.get("output_volume")) - 0.63) < 1e-6,
+          cfg.get("output_volume"))
+    dev._on_outvol(0)
+    check("回调 0% 夹到 0.02", abs(float(cfg.get("output_volume")) - 0.02) < 1e-6,
+          cfg.get("output_volume"))
+    dev._on_outvol(250)
+    check("回调 250% 夹到 1.0", abs(float(cfg.get("output_volume")) - 1.0) < 1e-6,
+          cfg.get("output_volume"))
+    dev._on_outvol(30)
+    dev.sync_from_config()
+    check("sync_from_config 回溯滑块值", abs(dev.sl_outvol.fvalue() - 30.0) < 1e-6,
+          dev.sl_outvol.fvalue())
+    dev.tg_align.setChecked(False, emit=True)
+    check("自动对齐开关写配置", cfg.get("align_output_volume") is False,
+          cfg.get("align_output_volume"))
+    dev.tg_align.setChecked(True, emit=True)
+    # PercentSlider：值域吸附 / 上报 / 鼠标点轨道中点
+    _ps = _PS(30, 2, 100, 1, 240)
+    _ps.setFValue(-5)
+    _sn = [_ps.fvalue()]
+    _ps.setFValue(999)
+    _sn.append(_ps.fvalue())
+    _ps.setFValue(2.4)
+    _sn.append(_ps.fvalue())
+    check("PercentSlider 越界/步进吸附", _sn == [2.0, 100.0, 2.0], _sn)
+    _got = []
+    _ps.fChanged.connect(lambda v: _got.append(v))
+    _ps.setFValue(50, emit=True)
+    check("PercentSlider emit 上报", bool(_got) and abs(_got[-1] - 50.0) < 1e-6, _got)
+    _ps2 = _PS(30, 2, 100, 1, 240)
+    _got2 = []
+    _ps2.fChanged.connect(lambda v: _got2.append(v))
+    from PySide6.QtTest import QTest as _QT
+    _px = int(8 + (240 - 46 - 8) * 0.5)
+    _QT.mousePress(_ps2, Qt.LeftButton, pos=_QP(_px, 15))
+    _QT.mouseRelease(_ps2, Qt.LeftButton, pos=_QP(_px, 15))
+    check("鼠标点轨道中点 ≈ 50%", bool(_got2) and 45 <= _got2[-1] <= 55, _got2)
+    _got2.clear()
+    _ps2.setFValue(30)
+    _QT.keyClick(_ps2, Qt.Key_Right)
+    check("右方向键 +1%", bool(_got2) and abs(_got2[-1] - 31.0) < 1e-6, _got2)
+
+    # 示范音频按钮（v1.14.9）：播放 / 停止 / 到点自动恢复（mock winsound 不真出声）
+    from unittest import mock as _mock
+    import wave as _wave
+    import demo_audio as _demo_mod
+    check("设备页有示范按钮", hasattr(dev, "btn_demo") and "示范" in dev.btn_demo.text(),
+          dev.btn_demo.text())
+    _played = []
+    _wav_tmp = os.path.join(tmp, "demo_test.wav")
+
+    def _rec_play(snd, flags):
+        _played.append((snd, flags))
+
+    with _mock.patch("winsound.PlaySound", side_effect=_rec_play), \
+            _mock.patch.object(_demo_mod, "default_demo_wav_path",
+                               return_value=_wav_tmp):
+        dev._on_demo_click()
+        check("点示范后按钮变停止", dev._demo_playing and "停止" in dev.btn_demo.text(),
+              dev.btn_demo.text())
+        check("调用 winsound.PlaySound 播放 wav 文件",
+              bool(_played) and str(_played[-1][0]).endswith(".wav"),
+              _played[-1:] if _played else None)
+        check("异步播放标志（不阻塞界面）",
+              bool(_played) and bool(_played[-1][1] & 1),
+              _played[-1:] if _played else None)
+        check("示范音频文件已生成并缓存", os.path.isfile(_wav_tmp))
+        with _wave.open(_wav_tmp, "rb") as _w:
+            _wav_ok = (_w.getframerate() == 48000 and _w.getnchannels() == 2
+                       and _w.getsampwidth() == 2
+                       and 8.5 <= _w.getnframes() / 48000.0 <= 10.5)
+        check("示范 wav：48k / 立体声 / 16bit / 约 9.6 秒", _wav_ok)
+        _m1 = os.path.getmtime(_wav_tmp)
+        dev._on_demo_click()
+        check("再点一次停止并恢复按钮",
+              (not dev._demo_playing) and "示范" in dev.btn_demo.text()
+              and _played[-1][0] is None, _played[-1:] if _played else None)
+        dev._on_demo_click()
+        dev._demo_finished()
+        check("播放到点自动恢复按钮", (not dev._demo_playing)
+              and "示范" in dev.btn_demo.text())
+        dev._demo_finished()
+        check("缓存命中不重复合成（mtime 不变）", os.path.getmtime(_wav_tmp) == _m1)
+
     # 会话策略选择器（v1.11.0）：默认本机优先；切独立运行写配置并回切
     check("设备页会话策略默认本机优先",
           dev.tg_rdp.value() == "local_primary", dev.tg_rdp.value())

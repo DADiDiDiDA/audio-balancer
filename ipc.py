@@ -58,6 +58,9 @@ EV_RESCAN = NS + "AudioBalancer_Rescan_v2"
 # 为什么不只靠 mtime：核心可能正好在自己写配置（脏键期间 load() 会跳过该键），
 # 或两次写的 mtime 落在同一时间片里 —— 那种情况下用户等半天声音还在旧设备上。
 EV_RELOAD = NS + "AudioBalancer_Reload_v2"
+# 界面改了「输出设备音量」（设置页滑块）→ 让核心立刻把当前输出端点的系统
+# 音量设为新的 output_volume，不重建音频链路（不打断正在播放的声音）。
+EV_OUT_VOL = NS + "AudioBalancer_OutVol_v2"
 
 ERROR_ALREADY_EXISTS = 183
 ERROR_ACCESS_DENIED = 5

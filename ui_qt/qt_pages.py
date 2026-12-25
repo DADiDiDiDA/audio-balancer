@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
@@ -22,7 +22,7 @@ import ipc
 import procdesc
 from config import DEFAULTS
 from presets import EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS, VERSION
-from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter
+from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter, PercentSlider
 from .qt_theme import THEME, rgba, tint
 from .qt_widgets import (Badge, Card, ElideLabel, SegmentedControl, SettingGroup,
                         SettingRow, ThemedCombo, ToggleSwitch)
@@ -1731,9 +1731,35 @@ class DevicePage(Page):
         self.tg_align = ToggleSwitch(_b(self.cfg.get("align_output_volume", True)))
         self.tg_align.toggled.connect(lambda v: self._set("align_output_volume", bool(v)))
         self.row("volume", "自动对齐输出设备音量",
-                 "切到的耳机/音箱系统音量过低（或静音）时，自动抬到与 CABLE 输入一致的水平，"
-                 "避免「换了设备声音变小」。音量统一由 Windows 那个 CABLE 滑块控制。",
+                 "开启后，启动与切换/重连输出设备时会把它的系统音量设为下方「输出设备音量」的设定值"
+                 "（静音会一并解除）；关闭则引擎不改输出设备音量，仍可手动拖下方滑块调整。",
                  self.tg_align)
+
+        self.sl_outvol = PercentSlider(
+            _f(self.cfg.get("output_volume"), 0.30) * 100, 2, 100, 1, 250)
+        self.sl_outvol.fChanged.connect(self._on_outvol)
+        self.btn_demo = QPushButton("▶ 示范")
+        self.btn_demo.setObjectName("soft")
+        self.btn_demo.setFixedHeight(30)
+        self.btn_demo.setCursor(Qt.PointingHandCursor)
+        self.btn_demo.setToolTip(
+            "播放一段内置的轻柔旋律，试听响度均衡 / 频率均衡 / 输出设备音量的效果；再点一次停止")
+        self.btn_demo.clicked.connect(self._on_demo_click)
+        self._demo_timer = QTimer(self)
+        self._demo_timer.setSingleShot(True)
+        self._demo_timer.timeout.connect(self._demo_finished)
+        self._demo_playing = False
+        ov_box = QWidget()
+        ov_h = QHBoxLayout(ov_box)
+        ov_h.setContentsMargins(0, 0, 0, 0)
+        ov_h.setSpacing(8)
+        ov_h.addWidget(self.sl_outvol)
+        ov_h.addWidget(self.btn_demo)
+        self.row("audio", "输出设备音量",
+                 "当前输出设备（耳机/音箱）在 Windows 里的系统音量：拖动立即生效并持久保存，"
+                 "重启、切设备后也按此值对齐。点「示范」播放一段内置旋律试听处理效果；"
+                 "与上面 CABLE 滑块的「正常音量位置 / 最大增益」互不影响。",
+                 ov_box)
 
         self.st_ref = FloatStepper(
             _f(self.cfg.get("winvol_ref"), 0.20) * 100, 5, 60, 1, "%", 132, scale=1,
@@ -1777,6 +1803,69 @@ class DevicePage(Page):
         self._set("use_windows_volume", bool(on))
         self.st_ref.setEnabled(bool(on))
         self.st_max.setEnabled(bool(on))
+
+    def _on_outvol(self, v: float):
+        """「输出设备音量」滑块：写配置并立即落盘，通知核心改输出端点系统音量（不重连）。"""
+        try:
+            val = round(max(0.02, min(1.0, float(v) / 100.0)), 4)
+        except (TypeError, ValueError):
+            return
+        self.cfg.set("output_volume", val, force=True)
+        ok = self.cfg.save_now()
+        try:
+            ipc.set_event(ipc.EV_OUT_VOL)
+        except Exception:
+            pass
+        if not ok:
+            self.host.notify("输出设备音量没能保存：%s" % (self.cfg.save_error or "未知错误"),
+                             ok=False)
+
+    # ---------- 示范音频（v1.14.9）----------
+    def _demo_set_ui(self, playing: bool) -> None:
+        self._demo_playing = bool(playing)
+        self.btn_demo.setText("■ 停止" if playing else "▶ 示范")
+
+    def _stop_demo(self, stop_sound: bool = True) -> None:
+        if stop_sound:
+            try:
+                import winsound
+                winsound.PlaySound(None, 0)
+            except Exception:
+                pass
+        self._demo_timer.stop()
+        self._demo_set_ui(False)
+
+    def _demo_finished(self) -> None:
+        # 按音频时长估的定时器到点：只恢复按钮（不再 PlaySound(None)，以免打断刚点的下一轮）
+        self._demo_set_ui(False)
+
+    def _on_demo_click(self):
+        """试听示范音频：播放/停止切换；走系统默认输出 → CABLE → 引擎整条链。"""
+        if self._demo_playing:
+            self._stop_demo()
+            return
+        try:
+            import demo_audio
+            path = demo_audio.ensure_demo_wav()
+            dur_ms = demo_audio.duration_ms()
+        except Exception as exc:
+            self.host.notify("示范音频准备失败：%s" % exc, ok=False)
+            return
+        try:
+            import winsound
+            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC
+                               | winsound.SND_NODEFAULT)
+        except Exception as exc:
+            self.host.notify("播放示范音频失败：%s" % exc, ok=False)
+            return
+        self._demo_set_ui(True)
+        self._demo_timer.start(int(dur_ms) + 300)
+
+    def hideEvent(self, e):
+        # 切走设备页时停掉正在播的示范音频，避免声音突然从别的页面冒出来
+        if getattr(self, "_demo_playing", False):
+            self._stop_demo()
+        super().hideEvent(e)
 
     def _rescan(self):
         try:
@@ -1871,6 +1960,8 @@ class DevicePage(Page):
             self.tg_follow.setChecked(_b(self.cfg.get("auto_follow_default", True)))
             self.tg_rdp.set_value(self.cfg.get("session_policy", "local_primary"))
             self.tg_winvol.setChecked(_b(self.cfg.get("use_windows_volume", True)))
+            self.tg_align.setChecked(_b(self.cfg.get("align_output_volume", True)))
+            self.sl_outvol.setFValue(_f(self.cfg.get("output_volume"), 0.30) * 100)
             self.st_ref.setFValue(_f(self.cfg.get("winvol_ref"), 0.20) * 100)
             self.st_max.setFValue(_f(self.cfg.get("winvol_max_db"), 10.0))
         finally:

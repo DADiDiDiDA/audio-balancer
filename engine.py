@@ -429,6 +429,78 @@ def match_device(devices, name, dev_id="", allow_partial=True):
     return None, ""
 
 
+def find_render_endpoint(name, dev_id=""):
+    """按名字/端点 ID 找一个活动的渲染端点（pycaw 设备对象）；找不到返回 None。
+
+    与引擎里 _find 的匹配顺序一致：先「名字 + ID 同时一致」，再按名字。
+    只认状态为活动（state==1）的端点，未插/禁用的端点本来也改不了音量。
+    """
+    want = (name or "").strip()
+    wid = (dev_id or "").strip()
+    if not want and not wid:
+        return None
+    try:
+        for d in AudioUtilities.GetAllDevices():
+            try:
+                if int(getattr(d.state, "value", d.state)) != 1:
+                    continue
+            except Exception:
+                continue
+            nm = d.FriendlyName or ""
+            did = getattr(d, "id", "") or ""
+            if wid and nm == want and did == wid:
+                return d
+            if want and nm == want:
+                return d
+            if wid and not want and did == wid:
+                return d
+    except Exception:
+        return None
+    return None
+
+
+def set_output_endpoint_volume(name, dev_id, scalar):
+    """把输出端点（耳机/音箱）的 Windows 系统音量设为 scalar（0..1）并取消静音。
+
+    v1.14.9：核心进程的两个入口共用这一步——建会话/切设备时的自动对齐
+    （_align_output_volume），以及界面拖动「输出设备音量」滑块后的即时应用
+    （EV_OUT_VOL 事件）。UI 进程不初始化音频 COM，一律由这里在核心侧改端点。
+
+    返回 (ok, 原音量, 原是否静音, 说明)：
+      * ok False 时原音量 -1、说明为原因（找不到端点 / 读写失败）；
+      * 目标值夹在 0.02..1.0（0 会静音，用户会误以为处理没生效）；
+      * 已经等于目标且未静音时不重复 Set（幂等，避免无谓的音频栈抖动）。
+    """
+    try:
+        target = float(scalar)
+    except (TypeError, ValueError):
+        target = 0.30
+    if target != target or target in (float("inf"), float("-inf")):
+        target = 0.30
+    target = max(0.02, min(1.0, target))
+
+    dev = find_render_endpoint(name, dev_id)
+    if dev is None:
+        return False, -1.0, False, "没找到活动的输出端点「%s」" % (name or "?")
+    try:
+        ev = dev.EndpointVolume
+    except Exception as exc:
+        return False, -1.0, False, "拿不到端点音量接口：%s" % exc
+    try:
+        prev = float(ev.GetMasterVolumeLevelScalar())
+        was_muted = bool(ev.GetMute())
+    except Exception as exc:
+        return False, -1.0, False, "读取端点音量失败：%s" % exc
+    try:
+        if abs(prev - target) >= 1e-3:
+            ev.SetMasterVolumeLevelScalar(float(target), None)
+        if was_muted:
+            ev.SetMute(0, None)
+    except Exception as exc:
+        return False, prev, was_muted, "设置端点音量失败：%s" % exc
+    return True, prev, was_muted, ""
+
+
 class Engine:
     def __init__(self, config, on_status=None, log=None):
         self.config = config
@@ -900,82 +972,32 @@ class Engine:
             pass
 
     def _align_output_volume(self, out_dev, in_dev, cfg):
-        """输出端点的系统音量低于「监听输入（CABLE）」时，自动对齐到同一水平。
+        """建会话/切换输出设备时，把输出端点的系统音量设为设定值「输出设备音量」。
 
         现象（v1.14.2 现场实测）：引擎输出到真实端点时，流仍受该端点的
-        「系统音量」控制。用户把 H3S 端点音量调到 16%（听感正常），但耳机
-        端点只有 5%（约 -26 dB）——切过去声音就小一大截。
+        「系统音量」控制，切到一个音量只有 5% 的端点声音会小一大截。
 
-        自动对齐以「监听输入端点（CABLE Input）的实际系统音量」为参照：
-          * 输出端点被静音，或音量低于 CABLE（或低于 50%）→ 抬到与 CABLE
-            一致的水平（安全区间 20%–60%）；
-          * 输出端点音量本来就 ≥ CABLE 或 ≥50% → 不动，尊重用户手调。
-        只改「输出端点」这一个端点的音量，绝不碰 CABLE Input 的滑块；
-        音量上限 60%、下限 20%，不会突然震耳也不会小到听不见。
+        v1.14.9 起：对齐目标改为用户可手动设置并持久化的 output_volume
+        （设置页「输出设备音量」滑块，默认 30%），不再参照 CABLE 输入音量：
+          * 对齐开关打开：输出端点音量与设定值不一致或被静音 → 设为设定值；
+          * 开关关闭：完全不改输出端点音量（仍可在设置里手动拖滑块改）。
+        in_dev 参数保留（兼容旧调用签名），不再参与计算。
         """
         try:
             if not bool(cfg.get("align_output_volume", True)):
                 return
-            from pycaw.pycaw import AudioUtilities
-
-            def _find(name, did):
-                for d in AudioUtilities.GetAllDevices():
-                    try:
-                        if int(getattr(d.state, "value", d.state)) != 1:
-                            continue
-                    except Exception:
-                        continue
-                    nm = d.FriendlyName or ""
-                    if did and nm == name and d.id == did:
-                        return d
-                    if nm == name:
-                        return d
-                return None
-
-            # 参照：实际监听输入端点（CABLE）的系统音量
-            in_ev = None
-            in_d = _find(getattr(in_dev, "name", ""), getattr(in_dev, "id", ""))
-            if in_d is not None:
-                try:
-                    in_ev = in_d.EndpointVolume
-                except Exception:
-                    in_ev = None
-            # CABLE 自己（或找不到）时以 winvol_ref 兜底：0.2（20%）
-            if in_ev is not None:
-                try:
-                    ref_scalar = float(in_ev.GetMasterVolumeLevelScalar())
-                except Exception:
-                    ref_scalar = self._num(cfg, "winvol_ref", 0.20, 0.02, 0.8)
-                if not ref_scalar or ref_scalar > 1.0 or ref_scalar < 0.01:
-                    ref_scalar = self._num(cfg, "winvol_ref", 0.20, 0.02, 0.8)
-            else:
-                ref_scalar = self._num(cfg, "winvol_ref", 0.20, 0.02, 0.8)
-
-            ev = None
-            td = _find(getattr(out_dev, "name", ""), getattr(out_dev, "id", ""))
-            if td is not None:
-                try:
-                    ev = td.EndpointVolume
-                except Exception:
-                    ev = None
-            if ev is None:
+            target = self._num(cfg, "output_volume", 0.30, 0.02, 1.0)
+            ok, prev, was_muted, err = set_output_endpoint_volume(
+                getattr(out_dev, "name", ""), getattr(out_dev, "id", ""), target)
+            if not ok:
+                if err:
+                    self.log("输出设备音量对齐跳过：%s" % err)
                 return
-            muted = bool(ev.GetMute())
-            scalar = float(ev.GetMasterVolumeLevelScalar())
-            want = float(min(max(ref_scalar, 0.2), 0.6))     # 安全区间
-            # 输出端点健康（≥50% 且 ≥CABLE）且未静音 → 不动，尊重手调
-            if not muted and scalar >= 0.5 and scalar >= ref_scalar - 1e-3:
+            if abs(prev - target) < 1e-3 and not was_muted:
                 return
-            if abs(scalar - want) < 1e-3 and not muted:
-                return
-            try:
-                ev.SetMasterVolumeLevelScalar(float(want), None)
-                ev.SetMute(0, None)
-            except Exception:
-                return
-            self.log("输出设备「%s」系统音量过低（%d%%）或静音，已自动对齐到 %d%%"
-                     "（与监听输入 CABLE 音量一致）"
-                     % (out_dev.name, round(scalar * 100), round(want * 100)))
+            self.log("输出设备「%s」系统音量 %d%%%s → 已按设定对齐到 %d%%"
+                     % (getattr(out_dev, "name", "?"), round(prev * 100),
+                        "（原为静音）" if was_muted else "", round(target * 100)))
         except Exception:
             pass
 

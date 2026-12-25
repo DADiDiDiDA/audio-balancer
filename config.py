@@ -36,6 +36,11 @@ _MISSING = object()      # 区分「键不存在」和「键的值是 None」
 # verify_eq.py 有一条断言盯着这两个常量。
 EQ_GAIN_LIMIT = 12.0
 
+# 输出设备音量的合法区间（与 engine.set_output_endpoint_volume 的夹取一致）。
+# 下限 2%：设成 0 等于静音，用户会误以为处理没生效；上限 100%。
+OUTPUT_VOL_MIN = 0.02
+OUTPUT_VOL_MAX = 1.0
+
 DEFAULTS = {
     # 均衡
     "enabled": True,
@@ -105,9 +110,15 @@ DEFAULTS = {
     # 自动接管：Windows 里换默认输出设备时，把它当作新的输出设备，
     # 再把系统默认改回虚拟声卡
     "auto_follow_default": True,
+    # 输出设备（耳机/音箱）的 Windows 系统音量设定值（0..1，持久化）。
+    # v1.14.9 起：界面「设置 → 系统音量 → 输出设备音量」可手动拖动修改，
+    # 松手即写入本配置并让核心把当前输出端点的系统音量设为该值；
+    # 开启「自动对齐输出设备音量」时，启动 / 切换 / 重连输出设备也按此值应用。
+    "output_volume": 0.30,
     # 输出端点系统音量过低/静音时自动对齐到 CABLE 输入音量水平（v1.14.2）。
     # 引擎输出到真实端点时流仍受该端点系统音量控制，切到音量只有 5% 的
     # 端点会「声音偏小」；打开后自动抬到正常水平，统一由 CABLE 滑块控音量。
+    # （v1.14.9 起对齐目标改为上面可手动设置的 output_volume，不再读 CABLE 音量）
     "align_output_volume": True,
     # 远程桌面（RDP）会话策略。
     #   "local_primary"（默认）：整机只允许本机（控制台会话）真正接管声音。
@@ -601,6 +612,13 @@ class Config:
                             raw = v
                             v = _norm_eq_gains(v)
                             if v != raw:      # 规整掉 NaN/越界后与原值不同 → 落盘修正
+                                self._dirty_keys.add(k)
+                                self._forced.add(k)
+                        elif k == "output_volume":
+                            # 输出设备音量设定值：越界/写坏夹回 0.02..1.0 并落盘修正
+                            raw = v
+                            v = max(OUTPUT_VOL_MIN, min(OUTPUT_VOL_MAX, float(v)))
+                            if v != raw:
                                 self._dirty_keys.add(k)
                                 self._forced.add(k)
                         elif k == "program_boost_map":

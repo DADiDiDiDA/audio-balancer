@@ -1454,7 +1454,7 @@ class AppWindow:
         self.m_default = p.text(x + 22, ty + 140, "系统默认输出：—", 9, pal["dim"])
 
         vc = ty + 170
-        p.card(x, vc, w, 162)
+        p.card(x, vc, w, 214)
         p.text(x + 22, vc + 22, "用 Windows 音量滑块控制声音大小", 11, bold=True)
         p.help(x + 22 + ui_kit.text_width("用 Windows 音量滑块控制声音大小", 11, True) + 12,
                vc + 22,
@@ -1482,10 +1482,14 @@ class AppWindow:
         p.toggle(x + w - 24 - 46, vc + 126,
                  lambda: bool(cfg.get("align_output_volume", True)), self._on_align_vol)
         p.help(x + w - 24 - 46 - 24, vc + 132,
-               "切到的耳机/音箱系统音量过低（或静音）时自动抬到与 CABLE 一致的水平，"
-               "避免「换了设备声音变小」。开关在说明文字右侧。")
+               "开启后，启动/切设备时把输出设备系统音量设为下方「输出设备音量」的设定值；"
+               "关闭则引擎不改它。开关在说明文字右侧。")
+        p.field(x + 22, vc + 162, w - 44, "输出设备音量（耳机/音箱的系统音量，自动对齐按此值应用）",
+                float(cfg.get("output_volume", 0.30)) * 100, 2, 100, 1,
+                self._on_output_volume, fmt=lambda v: "%.0f%%" % v,
+                tip="拖动立即改当前输出设备的系统音量并保存；重启、切设备后也按此值对齐。")
 
-        by = vc + 172
+        by = vc + 224
         p.button(x + 22, by, 96, 34, "重新扫描", self._rescan_click, kind="ghost")
         p.button(x + 126, by, 116, 34, "应用并重连", self._apply_device)
         # 提示放按钮同一行右侧，不额外占高度，避免和底部状态栏重叠
@@ -2022,6 +2026,22 @@ class AppWindow:
     def _on_align_vol(self, v):
         self._set("align_output_volume", bool(v))
         self._reload_engine()
+
+    def _on_output_volume(self, v):
+        """输出设备音量滑块（Tk 回退版）：写配置并立即落盘，通知核心改端点系统音量。"""
+        try:
+            val = round(max(0.02, min(1.0, float(v) / 100.0)), 4)
+        except (TypeError, ValueError):
+            return
+        self.config.set("output_volume", val, force=True)
+        try:
+            self.config.save_now()
+        except Exception:
+            pass
+        try:
+            ipc.set_event(ipc.EV_OUT_VOL)
+        except Exception:
+            pass
 
     def _on_winvol_ref(self, v):
         self._set("winvol_ref", float(v) / 100.0)
