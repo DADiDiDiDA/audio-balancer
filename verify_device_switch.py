@@ -623,6 +623,33 @@ _keys_seg = _main_src2.split("keys = (", 1)[1].split(")", 1)[0] if "keys = (" in
 check("output_volume 不在会触发重连的热重载 keys 里", "output_volume" not in _keys_seg,
       _keys_seg)
 
+# 场景 J：v1.14.10 回归——Engine 实例必须暴露 set_output_endpoint_volume
+# （v1.14.9 里它是模块级函数，main.py 按实例方法调用，拖动滑块必抛 AttributeError）
+import ast  # noqa: E402
+import engine as _eng_mod  # noqa: E402
+_eng_inst = _eng_mod.Engine(_c4)
+check("Engine 实例暴露 set_output_endpoint_volume",
+      hasattr(_eng_inst, "set_output_endpoint_volume")
+      and callable(getattr(_eng_mod.Engine, "set_output_endpoint_volume", None)))
+_ev_j = _FakeEV(muted=False, scalar=0.30)
+with _um.patch("engine.AudioUtilities.GetAllDevices",
+               return_value=[type("O", (), {"FriendlyName": "扬声器J", "id": "j",
+                                            "state": type("S", (), {"value": 1})(),
+                                            "EndpointVolume": _ev_j})()]):
+    _ok_j, _prev_j, _mut_j, _err_j = _eng_inst.set_output_endpoint_volume("扬声器J", "j", 0.5)
+check("Engine 实例调用把端点音量 30% → 50%",
+      _ok_j and abs(_ev_j.scalar - 0.5) < 1e-3 and abs(_prev_j - 0.30) < 1e-3,
+      (_ok_j, _ev_j.scalar, _prev_j, _err_j))
+_eng_methods = set()
+for _n in ast.walk(ast.parse(open("engine.py", encoding="utf-8").read())):
+    if isinstance(_n, ast.ClassDef) and _n.name == "Engine":
+        _eng_methods = {b.name for b in _n.body if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef))}
+_main_calls = {n.func.attr for n in ast.walk(ast.parse(_main_src2))
+               if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+               and isinstance(n.func.value, ast.Name) and n.func.value.id == "engine"}
+check("main.py 所有 engine.* 调用都存在于 Engine 类",
+      not (_main_calls - _eng_methods), sorted(_main_calls - _eng_methods))
+
 root.destroy()
 print()
 print("通过 %d · 失败 %d" % (PASS, FAIL))

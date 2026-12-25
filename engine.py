@@ -1001,6 +1001,16 @@ class Engine:
         except Exception:
             pass
 
+    def set_output_endpoint_volume(self, name, dev_id, scalar):
+        """Engine 实例入口：转发到模块级 set_output_endpoint_volume。
+
+        v1.14.10：main.control_loop 收到 EV_OUT_VOL 后调用本方法即时改端点系统音量。
+        此前直接写在模块级函数，实例上不存在该属性，导致每次拖动滑块都抛
+        AttributeError，端点音量停留在旧值（试听无变化）。保留模块级函数供
+        _align_output_volume 与测试复用，这里只做薄委托。
+        """
+        return set_output_endpoint_volume(name, dev_id, scalar)
+
     def _session(self):
         # 每次会话都新建一个停止信号，并把它挂到 self._stop 上（request_reload
         # 停的是「当前这一场」）。上一场里还没退干净的线程持有的是旧对象，

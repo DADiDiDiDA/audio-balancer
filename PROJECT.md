@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.9"`（对应 `update.md` 的 v1.14.9 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.10"`（对应 `update.md` 的 v1.14.10 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
@@ -62,7 +62,7 @@
 | 文件 | 职责 | 关键入口 |
 | --- | --- | --- |
 | `main.py` | 核心进程入口、单实例与版本握手、托盘、控制循环、看门狗、按需拉起 UI、日志/缓存 7 天清理 | `main()` `:848`、`control_loop()` `:510`、`watchdog()` `:789`、`spawn_ui()` `:263`、`cleanup_runtime()` `:48`、`make_icon_image()` `:398` |
-| `engine.py` | 音频引擎：设备挑选/热插拔/临时忽略、采集与播放线程、AGC、音量曲线、状态发布、输出端点系统音量设置 | `Engine` `:504`、`_session()` `:1004`、`desired_gain()` `:284`、`volume_curve()` `:254`、`request_reload()` `:827`、`_align_output_volume()` `:974`、`find_render_endpoint()` `:432`、`set_output_endpoint_volume()` `:462`、`_eq_targets()` `:553` |
+| `engine.py` | 音频引擎：设备挑选/热插拔/临时忽略、采集与播放线程、AGC、音量曲线、状态发布、输出端点系统音量设置 | `Engine` `:504`、`_session()` `:1015`、`desired_gain()` `:284`、`volume_curve()` `:254`、`request_reload()` `:827`、`_align_output_volume()` `:974`、`Engine.set_output_endpoint_volume()` `:1004`、`find_render_endpoint()` `:432`、`set_output_endpoint_volume()` `:462`、`_eq_targets()` `:553` |
 | `dsp.py` | 直流阻断、十段 peaking biquad（`GraphicEQ`）、`ClickGuard`、8 点插值 `TruePeakLimiter`、BS.775 下混 | `EQ_BANDS` `:282`、`GraphicEQ` `:296`、`TruePeakLimiter` `:464`、`downmix_to_stereo()` `:630` |
 | `loudness.py` | ITU-R BS.1770-4 K 计权 + 两级门控滑动 LUFS（默认 1 s 窗口） | `KWeighting`、`SlidingLUFS` |
 | `wasapi_raw.py` | WASAPI RAW 播放器：核对 `GetMixFormat` 后 float32 直写，失败回退共享模式 | `RawPlayer` |
@@ -102,7 +102,7 @@
 | 常驻 daemon 线程必须有外层异常隔离，读跨进程状态文件的字段一律做类型兜底 | `ui_main.py:108 _watch_status()`、`ui_qt/qt_pages.py` `_st_str/_st_list` |
 | 所有短 TTL 缓存（会话检测、进程说明）用 `time.monotonic()`，不用墙钟 | `session.py:90 console_detached()`、`procdesc.py` |
 | 配置目录可写探测改 `config_dir()`，`app_dir()` 不动（找 `main.py`、`icon.ico`、日志仍依赖 exe 目录） | `config.py:327 app_dir()` / `:336 config_dir()` |
-| 输出端点系统音量只由核心进程的 `set_output_endpoint_volume()` 改（UI 不初始化音频 COM）：建会话/切设备走 `_align_output_volume`（目标 `output_volume`，`align_output_volume` 开关管是否自动改），手动滑块走 `EV_OUT_VOL` 事件；核心处理该事件时直接读磁盘 `output_volume`、不调 `config.load()`（会吞待重连项的 before/after 比较）；`output_volume` 不进热重载 `keys`（否则拖动会反复重连链路） | `engine.py:462 set_output_endpoint_volume()`、`engine.py:974 _align_output_volume()`、`main.py` EV_OUT_VOL 分支、`Config.load()` 归一化 |
+| 输出端点系统音量只由核心进程的 `set_output_endpoint_volume()` 改（UI 不初始化音频 COM）：建会话/切设备走 `_align_output_volume`（目标 `output_volume`，`align_output_volume` 开关管是否自动改），手动滑块走 `EV_OUT_VOL` 事件；核心 `main.control_loop` 必须通过 `Engine` 实例的薄委托 `Engine.set_output_endpoint_volume()` 调它（v1.14.10 修复：此前误按实例方法调用模块级函数，拖动滑块必抛 `AttributeError`、端点音量不生效），且直接读磁盘 `output_volume`、不调 `config.load()`（会吞待重连项的 before/after 比较）；`output_volume` 不进热重载 `keys`（否则拖动会反复重连链路） | `engine.py:462 set_output_endpoint_volume()`、`engine.py:1004 Engine.set_output_endpoint_volume()`、`engine.py:974 _align_output_volume()`、`main.py` EV_OUT_VOL 分支、`Config.load()` 归一化 |
 
 ## 5. 常见坑（现象 → 原因 → 怎么避免）
 
