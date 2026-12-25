@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.7"`（对应 `update.md` 的 v1.14.7 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.8"`（对应 `update.md` 的 v1.14.8 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
@@ -80,7 +80,7 @@
 | `ui_qt/` | 默认 Qt 界面：`qt_win`（主窗口/六页导航）、`qt_pages`（六页）、`qt_widgets`/`qt_extra`（控件/EQ 曲线/推子）、`qt_theme`（三套皮肤×明暗）、`qt_backdrop`（壁纸模糊） | `qt_win.py:33 NAV`、`_poll()` `:517`、`_poll_config()` `:591`、`_update_logo()` `:368` |
 | `gui.py` / `ui_kit.py` / `theme.py` / `chrome.py` | Tk 回退界面（非默认）：自绘卡片/控件、亚克力与 DWM 着色、去系统标题栏保留原生拖动 | `gui.py`（`TK_UI=1`）、`chrome.py` |
 | `verify_*.py` | 21 个回归/自检脚本（见 §8），不参与打包 | 各文件 main |
-| `音频均衡器.spec` | PyInstaller onefile 打包：从 `presets.py` 读版本打进资源、显式列 `ui_qt.*`、`upx=False` | `:13`、`hiddenimports` |
+| `音频均衡器.spec` | PyInstaller onedir 打包（v1.14.8 起）：`EXE(exclude_binaries=True)` + `COLLECT(contents_directory="_internal")`，从 `presets.py` 读版本打进资源、显式列 `ui_qt.*`、`upx=False` | `:13`、`hiddenimports` |
 
 ## 4. 关键不变量（改代码前必须看）
 
@@ -111,7 +111,8 @@
 | 声音「刺啦」/ 咔哒 | 设备缓冲低于 2×块 +6 ms 导致 WASAPI 补静音；或静音恢复时未 reset 平滑器/滤波器 | 保持自动缓冲；静音快路径进出口 `reset()` 全部状态；`ClickGuard` 只在真实不连续处淡化 |
 | 启动 / 静音恢复瞬间「先大一下」 | 升温期把 desired 强制 0 或 gain 归零，0.4 s 后突然压下来 | 升温期只压不提 `min(0.0, desired)`，恢复时 `gain = min(0, gain)` 并置 `fresh` |
 | 静音名单程序切前台仍无声 | 把「我们压下去的 0」记成原音量；会话重建后旧标识匹配不上 | `_user_vol()` 只兜首次接管的歧义 0；`_user_intent()` 允许用户手动 0；`mute_state.json` 的 `pressed` 区分压低态；`_orig_key()` 按 pid+进程名迁移 |
-| 托盘拉起 UI 在沙箱失败、真机正常 | 沙箱窗口站/令牌上下文差异，PyInstaller onefile 父子标记污染 | 真机已验证正常；`_clean_pyi_env()` + `ShellExecuteW` 为主路径；不要在沙箱里复现结论当作代码缺陷 |
+| 托盘拉起 UI 在沙箱失败、真机正常 | 沙箱窗口站/令牌上下文差异，PyInstaller 父子标记污染（旧 onefile 构建；v1.14.8 起 onedir 已无解压子进程） | 真机已验证正常；`_clean_pyi_env()` + `ShellExecuteW` 保留兜底；不要在沙箱里复现结论当作代码缺陷 |
+| 只复制了 `音频均衡器.exe`，双击报缺少 DLL / 界面起不来 | onedir 模式依赖同级 `_internal\`（Qt 运行时与 Python 依赖都在其中） | 部署/迁移时 `音频均衡器.exe` 与 `_internal\` 一起复制（v1.14.8 起） |
 | 配置「改了重启又变回去」 | 键名写错进了 `unknown_keys`；或两进程整份快照互相覆盖 | 查日志 warning 与 `Config.unknown_keys`；按脏键合并 + 跨进程锁 |
 | 远程桌面里本机失去声音 / 界面跑到远程 | 跨会话抢 `Global\` 互斥量 | 默认 `local_primary` 在远程会话直接退出；需要两边各跑一套时选 `independent` |
 | 按钮中文上下被裁 | QSS padding 与固定高度不匹配 | 按钮高度 ≥ 字体行高 + 上下 padding + 4；改 QSS 时同步检查 `setFixedHeight` |
@@ -142,7 +143,7 @@
 | 新增配置项 | `config.py:DEFAULTS` + 必要时 `_norm_*` 归一化；**不要**写进 `_OBSOLETE_KEYS`；需要随会话隔离则走 `scoped_artifact_path()` |
 | 新增 Qt 界面页 | `ui_qt/qt_pages.py` 加 `Page` 子类（实现 `sync(st)` / `sync_from_config()` / `refresh_theme()`），在 `ui_qt/qt_win.py:33 NAV` 注册六元组条目并加进 `pages`；同步更新 `verify_qt_ui.py` 的导航/页数断言 |
 | 新增 DSP 环节 | `engine.py:_session()` 的 `playback()` 内按 §2 顺序插入，同步检查静音快路径进出两处的 `reset()` 与并行链 `dc2/eq2` |
-| 新增打包依赖 | `音频均衡器.spec` 的 `hiddenimports` / `datas`；Qt 子模块必须显式列出，`upx=False` 不要改回 |
+| 新增打包依赖 | `音频均衡器.spec` 的 `hiddenimports` / `datas`；Qt 子模块必须显式列出，`upx=False` 不要改回；v1.14.8 起 onedir 下资源落在 `_internal\`（`sys._MEIPASS`），部署时 `exe` 与 `_internal\` 必须同级 |
 
 ## 8. 怎么验证
 
@@ -167,7 +168,8 @@ python verify_procs_list.py && python verify_mute_ui_192.py && python verify_chr
 python verify_audio.py             # RAW 格式/失真/增益端到端（需音频设备）
 # 4) 打包与部署（必须 --clean，否则秒过不更新 exe）
 python -m PyInstaller 音频均衡器.spec --noconfirm --clean
-# 先停旧核心进程，再把 dist/音频均衡器.exe 复制到上级目录
+# 产出 dist/音频均衡器/{音频均衡器.exe, _internal/}；先停旧核心进程，
+# 旧 exe 与旧 _internal 移入回收站后，把新 exe 与 _internal 整体复制到上级目录
 ```
 
 > 旧版 PROJECT.md 提到的 `_ui_audit.py` / `_audit_buttons.py` / `_probe_qt.py` / `_stress_ui.py` /
@@ -183,6 +185,7 @@ python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 - 两块同名输出设备在下拉框里外观相同，只能选到第一个（ID 兜底只在名字变了时起作用）。
 - 十段 EQ 为固定频点、固定 Q≈1.41，不支持自定义频率/Q，也不做对数频率轴频谱曲线。
 - 沙箱内托盘拉起 UI 会失败（窗口站/令牌上下文差异），真机已验证正常；**不要把沙箱失败记为代码缺陷**。
+- **onedir 分发（v1.14.8）**：`音频均衡器.exe` 必须与同级 `_internal\` 一起部署/移动，单独拷走 exe 不能运行；核心经 `sys.executable` 拉起 UI（`main.py:284`），`app_dir()`/`config_dir()` 取 exe 所在目录（不是 `_internal\`），`icon.ico` 在 `_internal\`。未做代码签名与多版本 Windows 矩阵实测。
 
 **未验证 / 环境受限（不要写成通过）**：
 - 附录中记录的 CPU/THD/延迟/逐块误差数值来自 v1.7–v1.10 时代的历史测量，当前 v1.14.x 未在本次文档核对中重测。

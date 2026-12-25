@@ -8,8 +8,8 @@
 | 项目 | 说明 |
 | --- | --- |
 | 平台 | Windows 10 / 11 |
-| 技术栈 | Python 3 · NumPy · soundcard · pycaw / comtypes · PySide6（界面）· PyInstaller |
-| 当前版本 | **v1.14.7** |
+| 技术栈 | Python 3 · NumPy · soundcard · pycaw / comtypes · PySide6（界面）· PyInstaller（onedir 目录分发） |
+| 当前版本 | **v1.14.8** |
 | 仓库 | 见 src 目录的 git 仓库 |
 | 外部依赖 | [VB-CABLE](https://vb-audio.com/Cable/) 虚拟声卡 |
 
@@ -194,7 +194,7 @@ python main.py --minimized     # 只起核心
 python -m PyInstaller 音频均衡器.spec --noconfirm --clean
 ```
 
-产物 `dist/音频均衡器.exe` 复制到上级目录即完成部署。exe 含 Qt 运行时，体积约 107 MB。
+产物为 `dist\音频均衡器\` 目录（`音频均衡器.exe` + `_internal\`；Qt 运行时、`soundcard` / `pycaw` / `comtypes` 与 `icon.ico` 都在 `_internal\` 内）。部署时把两者一起复制到上级目录（`音频均衡器.exe` 与 `_internal\` 必须同级，不能只拷 exe）；旧版先退出核心进程，旧 `音频均衡器.exe` 与旧 `_internal\` 移入回收站后再复制。onedir 启动不再把单文件解压到临时目录，代价是磁盘占用比 onefile 大。
 
 ## 常见问题
 
@@ -250,7 +250,7 @@ src/
 
 - **不做什么**：不安装虚拟驱动、不写 APO、不改系统音量滑块（只读）、不管独占模式/ASIO 输出、不做离线音频文件处理。
 - **不能破的约束**：响度测量在增益前、EQ 后；程序增强副本在测量后叠加且不静音原会话；RAW 前核对设备混音格式；核心/UI 通过 IPC 与按键合并配置通信，UI 不碰音频 COM；`local_primary` 下远程会话直接退出。完整清单与代码位置见 [PROJECT.md](PROJECT.md) §4。
-- **改完怎么验证**：`verify_engine.py`（改 `engine.py` 必跑）、`verify_persist.py`、`verify_qt_ui.py`、`verify_program_boost.py` 等 `verify_*.py`，打包 `python -m PyInstaller 音频均衡器.spec --noconfirm --clean`。旧文档中已不存在的诊断脚本不要执行，以仓库实际脚本为准。
+- **改完怎么验证**：`verify_engine.py`（改 `engine.py` 必跑）、`verify_persist.py`、`verify_qt_ui.py`、`verify_program_boost.py` 等 `verify_*.py`，打包 `python -m PyInstaller 音频均衡器.spec --noconfirm --clean`（v1.14.8 起为 onedir，产出 `dist\音频均衡器\` 的 `音频均衡器.exe` + `_internal\`，部署时两者同级整体复制）。旧文档中已不存在的诊断脚本不要执行，以仓库实际脚本为准。
 - **术语约定**：「核心进程」= 无窗口常驻进程；「UI 进程」= `--ui` 界面进程；「配置目录」= `config_dir()` 返回值；「程序增强」= 进程级回环叠加式放大；「会话策略」= `local_primary` / `independent`。
 - **文档与代码不一致时**：以当前代码为准修订文档，并在变更摘要中单列原描述、代码依据与改动，供维护者复核；不要顺手改代码或版本号。
 

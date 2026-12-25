@@ -70,18 +70,17 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# --- onedir（v1.14.8 起）：exe 只含引导器与 PYZ，依赖 / 资源输出到 _internal\ ---
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='音频均衡器',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
@@ -91,4 +90,14 @@ exe = EXE(
     entitlements_file=None,
     version=_version_info,
     icon=['icon.ico'],
+    contents_directory='_internal',
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name='音频均衡器',
 )
