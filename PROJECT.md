@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.10"`（对应 `update.md` 的 v1.14.10 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.11"`（对应 `update.md` 的 v1.14.11 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
@@ -80,7 +80,7 @@
 | `ui_main.py` | UI 进程入口，状态代理、命令队列、配置 mtime 轮询，默认拉 Qt、`TK_UI=1` 回退 Tk | `run_ui()` `:225`、`_watch_status()` `:108` |
 | `ui_qt/` | 默认 Qt 界面：`qt_win`（主窗口/六页导航）、`qt_pages`（六页）、`qt_widgets`/`qt_extra`（控件/EQ 曲线/推子）、`qt_theme`（三套皮肤×明暗）、`qt_backdrop`（壁纸模糊） | `qt_win.py:33 NAV`、`_poll()` `:517`、`_poll_config()` `:591`、`_update_logo()` `:368` |
 | `gui.py` / `ui_kit.py` / `theme.py` / `chrome.py` | Tk 回退界面（非默认）：自绘卡片/控件、亚克力与 DWM 着色、去系统标题栏保留原生拖动 | `gui.py`（`TK_UI=1`）、`chrome.py` |
-| `verify_*.py` | 22 个回归/自检脚本（见 §8），不参与打包 | 各文件 main |
+| `verify_*.py` | 23 个回归/自检脚本（见 §8），不参与打包 | 各文件 main |
 | `音频均衡器.spec` | PyInstaller onedir 打包（v1.14.8 起）：`EXE(exclude_binaries=True)` + `COLLECT(contents_directory="_internal")`，从 `presets.py` 读版本打进资源、显式列 `ui_qt.*`、`upx=False` | `:13`、`hiddenimports` |
 
 ## 4. 关键不变量（改代码前必须看）
@@ -167,6 +167,7 @@ python verify_eq.py                # 十段 EQ 频响/平滑/界面
 python verify_preset.py && python verify_program_boost.py
 python verify_persist.py           # 配置持久化、静音恢复、归一化（覆盖面最广）
 python verify_rdp.py && python verify_scope.py && python verify_version_handshake.py
+python verify_device_busy.py       # 设备被独占 0x8889000A 识别/短重试/不误切设备（v1.14.11）
 python verify_device_switch.py && python verify_watchdog.py && python verify_spawn_ui_145.py
 python verify_demo_audio.py        # 示范音频波形/主音/WAV 往返/缓存（v1.14.9）
 # 3) 界面与端到端
@@ -448,16 +449,21 @@ Tk 版仍在（`TK_UI=1` 可回退，Qt 启动异常时也会自动降级）。T
   - `local_primary`（默认）：`session.should_yield()` 成立（远程桌面会话 / 本机会话被
     挤掉）时，核心启动直接退出、UI 不显示 —— 不抢全局互斥量，界面与声音永远只归
     本机。根治「本机点开界面却跑到远程桌面、本机没声音」：RDP 连接在线重置音频
-    端点（`0x8889000a`），旧核心重连失败退出，RDP 会话随后抢走全局锁；旧行为下
+    端点（设备失效/被占用等错误），旧核心重连失败退出，RDP 会话随后抢走全局锁；旧行为下
     本机双击 exe 只会唤醒远程会话的界面。
   - `independent`（等价旧 `rdp_takeover=True`）：核心/UI 互斥量与事件全部改用会话级
     `Local\` 作用域（`ipc._resolve_name`），本机与远程桌面各跑一套、互不干扰。
   - 老配置 `rdp_takeover: true` 在 `Config.load()` 时自动升级为 `independent`。
   - 引擎 `_rdp_blocked(cfg)` 现在按 `session_policy` 判定：`local_primary` 在远程场景
     暂停（`paused="rdp"`），`independent` 则照常建链接管。
-- **设备失效重连（v1.11.0）**：`_supervise` 记录同一错误连续次数；同一错误 15 次
-  且退避已达 10 秒档后，清空「记住的设备」重新挑选健康设备（`0x8889000a` 等永久性
-  失效不再无限重试同一对设备）。
+- **设备失效重连（v1.11.0）**：`_supervise` 记录同一错误连续次数；同一错误 30 次
+  且退避已达 10 秒档后，把当前设备记为临时忽略并改挑健康设备（只针对
+  `AUDCLNT_E_DEVICE_INVALIDATED` = `0x88890004` / 设备消失这类永久性错误；保留用户偏好）。
+- **设备被独占（v1.14.11）**：`0x8889000A` 是 `AUDCLNT_E_DEVICE_IN_USE`（端点被其它程序独占，
+  如游戏独占耳机），不是永久失效：`is_device_busy()` 识别异常/文本；`_Out` 两端都失败或
+  `open_recorder` 全败时抛 `DeviceBusyError`（含槽位与设备名）；`_supervise` 固定 2 秒重试、
+  不累计坏设备次数、不触发 `_ignore_failed_devices()`、不切走输出；释放后 `_session` 自动恢复
+  并写日志；`main.py` 首次进入时发托盘提示，UI 侧栏悬停显示完整 error 文本。
 - **CPU：先测再改（v1.7.2）**：py-spy 采样发现空闲时的开销根本不在算法，而在三处「等」和
   「重复」：① 静音时照样跑完整 DSP 链；② 采集每 2.5ms 醒一次问 WASAPI（一块要醒 4~7 次，
   而每次 `time.sleep` 本身约 40µs CPU）；③ 每次探测默认设备都走 pycaw `GetSpeakers()`→

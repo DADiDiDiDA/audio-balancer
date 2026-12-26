@@ -86,6 +86,43 @@ def restore_timer_resolution():
         pass
 
 
+# WASAPI：端点正被别的程序独占（AUDCLNT_E_DEVICE_IN_USE）。
+# 注意它和 AUDCLNT_E_DEVICE_INVALIDATED（0x88890004，设备失效/拔出）不是一回事：
+# 前者持有者一释放就恢复（典型：游戏在耳机上开了独占模式），后者才需要换设备。
+# v1.14.11 之前误把它当永久失效，连错 30 次会临时忽略当前输出并切到别的设备。
+DEVICE_IN_USE_HRESULT = 0x8889000A
+
+
+class DeviceBusyError(RuntimeError):
+    """音频端点被其它程序独占（0x8889000A）。
+
+    slot: "in"（回环采集端）或 "out"（真实输出端）；device: 端点友好名。
+    """
+
+    def __init__(self, message, slot="", device=""):
+        super().__init__(message)
+        self.slot = slot
+        self.device = device
+
+
+def is_device_busy(exc) -> bool:
+    """异常或错误文本是否表示「端点被其它程序独占」。"""
+    if exc is None:
+        return False
+    if isinstance(exc, DeviceBusyError):
+        return True
+    hr = getattr(exc, "hresult", None)
+    if isinstance(hr, int) and (hr & 0xFFFFFFFF) == DEVICE_IN_USE_HRESULT:
+        return True
+    if not isinstance(exc, str):
+        for a in getattr(exc, "args", ()) or ():
+            if isinstance(a, int) and (a & 0xFFFFFFFF) == DEVICE_IN_USE_HRESULT:
+                return True
+    txt = str(exc).lower()
+    return ("0x8889000a" in txt or "audclnt_e_device_in_use" in txt
+            or "被其它程序独占" in txt)
+
+
 def open_recorder(mic, samplerate, channels, blocksize):
     """打开 soundcard 回环采集，并给采集器打两个补丁，专治「静音时白烧 CPU」。
 
@@ -117,6 +154,11 @@ def open_recorder(mic, samplerate, channels, blocksize):
             last_err = exc
             rec = None
     if rec is None:
+        if is_device_busy(last_err):
+            nm = getattr(mic, "name", "?") or "?"
+            raise DeviceBusyError(
+                "监听输入「%s」被其它程序独占（0x8889000A）" % nm,
+                slot="in", device=nm)
         raise last_err if last_err else RuntimeError("无法打开采集设备")
     try:
         import soundcard.mediafoundation as _mf
@@ -355,17 +397,31 @@ class _Out:
         self.mode = "unknown"
 
     def __enter__(self):
+        raw_err = None
         try:
             self.raw = RawPlayer(self.out_dev.name, SR, CHANNELS,
                                  buffer_ms=self.buffer_ms).open()
             self.mode = "raw" if self.raw.used_raw else "shared"
             return self
-        except Exception:
+        except Exception as exc:
+            raw_err = exc
             self.raw = None
+        try:
             self.sc = self.out_dev.player(samplerate=SR, channels=CHANNELS, blocksize=BLOCK)
             self.sc.__enter__()
-            self.mode = "shared-fallback"
-            return self
+        except Exception as exc:
+            self.sc = None
+            # RAW 与共享回退都打不开，且原因指向「被独占」：给出可读、可区分的
+            # 异常（原来是 soundcard 的 RuntimeError: Error 0x8889000a，看不出
+            # 是哪个设备、什么原因，日志里还会被误当成设备永久失效）。
+            if is_device_busy(raw_err) or is_device_busy(exc):
+                name = getattr(self.out_dev, "name", "?") or "?"
+                raise DeviceBusyError(
+                    "输出设备「%s」被其它程序独占（0x8889000A）" % name,
+                    slot="out", device=name) from exc
+            raise
+        self.mode = "shared-fallback"
+        return self
 
     def play(self, data):
         if self.raw is not None:
@@ -532,6 +588,8 @@ class Engine:
         # 又不能去碰会话的 _stop（那会让新会话刚起来就被停掉）。
         self._wake = threading.Event()
         self._thread = None
+        # 正因「端点被其它程序独占」而等待恢复（只用于日志/状态去重）
+        self._busy_waiting = False
         self._q = None
         # 诊断用：设置为 callable(x, y) 可拿到「采集到的输入」与「即将送出的输出」
         self.tap = None
@@ -901,6 +959,27 @@ class Engine:
             except Exception as exc:
                 if not self._run:
                     break
+                if is_device_busy(exc):
+                    # v1.14.11：端点被其它程序独占（0x8889000A）是临时状态：
+                    # 不累计坏设备次数、不临时忽略/切换设备，固定 2 秒重试，
+                    # 持有者退出或释放独占后很快自动恢复。
+                    same_err_streak = 0
+                    last_err_key = None
+                    err_txt = str(exc).splitlines()[0][:70]
+                    self._publish(running=False,
+                                  error="音频链路中断：%s（2 秒后重试）" % err_txt)
+                    if not self._busy_waiting:
+                        self._busy_waiting = True
+                        self.log(
+                            "设备被其它程序独占（0x8889000A）：%s；"
+                            "请关闭占用该设备的程序，或在 Windows 声音设置 → 该设备属性 → 高级 "
+                            "中取消「允许应用程序独占控制此设备」，等待其释放后会自动恢复"
+                            % err_txt)
+                    self._wake.wait(2.0)
+                    self._wake.clear()
+                    backoff = 2.0
+                    continue
+                self._busy_waiting = False
                 err_key = str(exc).splitlines()[0][:40]
                 if err_key == last_err_key:
                     same_err_streak += 1
@@ -910,12 +989,13 @@ class Engine:
                 self._publish(running=False,
                               error="音频链路中断：%s（%.0f 秒后重连）"
                               % (str(exc).splitlines()[0][:70], backoff))
-                # 设备失效（0x8889000a AUDCLNT_E_DEVICE_INVALIDATED、拔插、
+                # 设备失效（AUDCLNT_E_DEVICE_INVALIDATED = 0x88890004、拔插、
                 # RDP 重置端点）是「当前设备再也不可用」的永久性错误：一直重试
-                # 同一对设备只会无限失败。连错 15 次（约 10 秒档坚持 2 分钟）后
+                # 同一对设备只会无限失败。连错 30 次（约 10 秒档坚持 2 分钟）后
                 # 把当前设备记为「临时忽略」（只在本进程内存里），让 _pick_*
                 # 跳过它改挑健康设备；**绝不清空用户配置里的设备偏好**，设备恢复
                 # （清单变化）后会自动回到用户原来选的设备（v1.11.1）。
+                # 注意：0x8889000A 是 DEVICE_IN_USE（已被上面的短重试分支接住）。
                 if same_err_streak >= 30 and backoff >= 10.0:
                     self._ignore_failed_devices()
                     self.log("同一设备错误反复出现 %d 次，临时忽略该设备并改挑可行设备"
@@ -1113,6 +1193,9 @@ class Engine:
         self._publish(running=True, error=None, paused=None,
                       input=in_dev.name, output=out_dev.name,
                       boost_error=(boost.error or None) if boost is not None else None)
+        if getattr(self, "_busy_waiting", False):
+            self._busy_waiting = False
+            self.log("设备独占已解除，音频链路已恢复")
 
         def capture():
             ensure_com()
@@ -1526,9 +1609,14 @@ class Engine:
         # 工作线程挂了必须把现场抛出去：否则界面永远显示 running=True、
         # 响度永远是初值，而日志里什么都没有（这次排查就是被这个坑的）
         if self._thread_error:
-            err = self._thread_error.splitlines()[-1][:160]
-            self._publish(running=False, error="音频链路中断：%s" % err)
-            raise RuntimeError(err)
+            err_line = self._thread_error.strip().splitlines()[-1][:200]
+            for _prefix in ("engine.DeviceBusyError: ", "DeviceBusyError: ",
+                            "RuntimeError: "):
+                if err_line.startswith(_prefix):
+                    err_line = err_line[len(_prefix):]
+                    break
+            self._publish(running=False, error="音频链路中断：%s" % err_line)
+            raise RuntimeError(err_line)
 
     def diagnostics(self):
         return dict(self.status)

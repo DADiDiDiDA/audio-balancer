@@ -188,7 +188,9 @@ calls7 = []
 
 def boom7():
     calls7.append(1)
-    raise Exception("音频链路中断：Error 0x8889000a")
+    # 永久性设备失效用 DEVICE_INVALIDATED（0x88890004）模拟；0x8889000A 是
+    # DEVICE_IN_USE（被其它程序独占），v1.14.11 起走短重试分支、不再临时忽略。
+    raise Exception("音频链路中断：Error 0x88890004")
 
 
 class _FW7:

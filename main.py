@@ -21,7 +21,7 @@ import session
 import theme
 from config import Config, app_dir, config_dir
 from device_guard import DeviceGuard
-from engine import Engine
+from engine import Engine, is_device_busy
 from muter import Muter, ensure_com
 from presets import VERSION
 
@@ -595,6 +595,15 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 last_err = err
                 if err:
                     log("引擎异常：%s" % err)
+                    if is_device_busy(err) and icon is not None:
+                        try:
+                            icon.notify(
+                                "音频设备被其它程序独占（如游戏独占模式），已自动等待恢复。"
+                                "请关闭占用该设备的程序，或在 Windows 声音设置 → 该设备属性 → 高级"
+                                "中取消“允许应用程序独占控制此设备”。",
+                                "音频均衡器")
+                        except Exception:
+                            pass
 
             # 设备被临时忽略（连续失败后切走）/ 恢复：托盘弹通知，用户能看到
             # 「H3S 休眠了所以切到耳机」而不是毫无提示地换设备（v1.14.2）。

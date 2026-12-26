@@ -587,6 +587,12 @@ class MainWindow(QWidget):
             text = f"{text}<br><span style='color:{rgba(p.text_muted, 1.0)}'>{sub}</span>"
         self.side_status.setText(
             f"<span style='color:{rgba(color, 1.0)}'>●</span> {text}")
+        # 出错时把完整原因挂在提示里：侧栏只显示「链路中断」，悬停可看是哪个
+        # 设备被独占 / 还是别的错误（状态文件里的 error 文本）。
+        try:
+            self.side_status.setToolTip(str(err) if err else "")
+        except Exception:
+            pass
 
     def _poll_config(self) -> None:
         try:
