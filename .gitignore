@@ -16,6 +16,8 @@ _*
 # 运行现场（exe 同目录生成）
 *.log
 config.json
+config.json.bak*
+config.json.lock
 
 # 旧版界面截图
 界面_*.png
