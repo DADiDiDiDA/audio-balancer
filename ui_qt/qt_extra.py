@@ -612,7 +612,7 @@ class EQCurve(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         r = self._plot()
-        mid, half = r.center().y(), r.height() / 2.0
+        mid = r.center().y()
 
         _draw_panel(painter, self.rect(), p)
         _draw_grid(painter, r, p)

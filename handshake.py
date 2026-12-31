@@ -24,7 +24,7 @@ import ctypes.wintypes as wt
 import os
 import time
 
-from ipc import NS, EV_UI_QUIT
+from ipc import NS
 
 PROCESS_TERMINATE = 0x0001
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000

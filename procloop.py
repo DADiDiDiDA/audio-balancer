@@ -20,7 +20,6 @@ import ctypes.wintypes as wt
 import json
 import os
 import re
-import sys
 import threading
 import time
 import uuid

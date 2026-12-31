@@ -16,7 +16,7 @@ import traceback
 import ipc
 import autostart
 import handshake
-import muter as muter_mod          # 先 import：pycaw(comtypes) 必须先于 soundcard
+import muter as muter_mod          # noqa: F401 先 import：pycaw(comtypes) 必须先于 soundcard
 import session
 import theme
 from config import Config, app_dir, config_dir

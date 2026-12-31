@@ -263,7 +263,7 @@ def run_ui():
 
     import tkinter as tk
     from config import Config, app_dir
-    from gui import APP_TITLE, AppWindow
+    from gui import AppWindow
 
     config = Config()
     engine = StatusEngine()

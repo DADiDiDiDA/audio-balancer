@@ -10,7 +10,7 @@
 from collections import deque
 
 import numpy as np
-from scipy.signal import sosfilt, sosfilt_zi
+from scipy.signal import sosfilt
 
 
 # ---------------------------------------------------------------- 标准系数

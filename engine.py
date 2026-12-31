@@ -27,6 +27,7 @@ import ctypes
 import numpy as np
 
 # comtypes(pycaw) 必须先于 soundcard 初始化，否则两个库的 COM 单元模式会打架
+from comtypes import CLSCTX_ALL
 from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
 from pycaw.pycaw import AudioSession, AudioUtilities  # noqa: F401
 import soundcard as sc

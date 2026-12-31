@@ -11,7 +11,6 @@
 改默认设备用的是 Windows 未公开但所有播放器都在用的 IPolicyConfig，
 不需要管理员权限，也不写注册表。
 """
-import ctypes
 from ctypes import POINTER, c_int, c_longlong, c_void_p, c_wchar_p
 
 from comtypes import CLSCTX_ALL, COMMETHOD, GUID, HRESULT, IUnknown, CoCreateInstance
@@ -144,11 +143,6 @@ def current_default():
         pass
     _default_cache["id"], _default_cache["name"] = dev_id, name
     return dev_id, name
-
-
-def is_virtual_name(name):
-    low = (name or "").lower()
-    return any(k in low for k in VIRTUAL_HINTS)
 
 
 class DeviceGuard:

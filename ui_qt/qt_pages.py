@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QFont, QPainter, QPainterPath
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
@@ -550,7 +550,7 @@ class LoudnessPage(Page):
         self.st_target.fChanged.connect(self._on_target)
         self.row_target = self.row(
             "funnel", "目标响度",
-            "希望听到的平均响度。−18 LUFS ≈ 常见视频音量；数值越小越响。",
+            "希望听到的平均响度。−18 LUFS ≈ 常见视频音量；数值越接近 0 越响。",
             self.st_target)
         self.st_range = FloatStepper(
             _f(self.cfg.get("target_range_db"), 3), 0, 8, 0.5, " dB", 132,
@@ -577,7 +577,7 @@ class LoudnessPage(Page):
         self.st_boost.fChanged.connect(lambda v: self._on_num("max_boost_db", v))
         self.row_boost = self.row(
             "chevron_up", "最大提升",
-            "最多提上来多少 dB；提得越多底噪也一起被放大（低于目标 34 dB 不再提升）。", self.st_boost)
+            "最多提上来多少 dB；提得越多底噪也会被放大（很小的声音不提升）。", self.st_boost)
         self.add(_two(row_att, self.row_boost))
 
         # 安静段落保护（v1.14.12）：BGM 垫底 / 过场 / 对白间隙这类「节目内安静片段」
@@ -588,9 +588,8 @@ class LoudnessPage(Page):
         self.st_guard.fChanged.connect(lambda v: self._on_num("boost_guard_db", v))
         self.row_guard = self.row(
             "funnel", "安静段落保护",
-            "当前响度比最近一段时间内的最高响度低超过这么多时，"
-            "判定为节目内的安静片段（BGM 垫底、过场、对白间隙），不再向上提升；"
-            "整段内容本身偏小声仍照常提升。0 = 关闭。",
+            "比最近峰值低超过这么多时视为安静片段（BGM 垫底、过场、对白间隙），"
+            "不再向上提升；整段偏小声仍照常提升。0 = 关闭。",
             self.st_guard)
         self.st_guardwin = FloatStepper(
             _f(self.cfg.get("boost_guard_window_s"), 30), 2, 120, 5, " 秒", 132,
@@ -599,8 +598,7 @@ class LoudnessPage(Page):
             lambda v: self._on_num("boost_guard_window_s", v))
         self.row_guardwin = self.row(
             "clock", "峰值记忆时长",
-            "「安静段落保护」回看多久以内的最高响度。越长越保守："
-            "安静段落要持续更久才会被重新提上来。",
+            "保护回看的最长时间；越长越保守。",
             self.st_guardwin)
         self.add(_two(self.row_guard, self.row_guardwin))
 
@@ -680,12 +678,11 @@ class LoudnessPage(Page):
         self.st_guard.setEnabled(on and not pas and auto)
         self.st_guardwin.setEnabled(on and not pas and auto)
         self.row_boost.set_desc(
-            "最多提上来多少 dB；提得越多底噪也一起被放大（低于目标 34 dB 不再提升）。"
+            "最多提上来多少 dB；提得越多底噪也会被放大（很小的声音不提升）。"
             + ("" if auto else "（仅自动电平模式生效）"))
         self.row_guard.set_desc(
-            "当前响度比最近一段时间内的最高响度低超过这么多时，"
-            "判定为节目内的安静片段（BGM 垫底、过场、对白间隙），不再向上提升；"
-            "整段内容本身偏小声仍照常提升。0 = 关闭。"
+            "比最近峰值低超过这么多时视为安静片段（BGM 垫底、过场、对白间隙），"
+            "不再向上提升；整段偏小声仍照常提升。0 = 关闭。"
             + ("" if auto else "（仅自动电平模式生效）"))
         self.row_range.set_desc(
             "落在这个范围内就不动手，避免一直微调带来的呼吸感。"
@@ -1820,7 +1817,6 @@ class DevicePage(Page):
         self._set("session_policy", key)
         try:
             import session
-            import sys
             if key == "local_primary" and session.in_remote_like():
                 self.host.notify(
                     "已切换为本机优先：本会话（远程桌面）将在程序重启后不再显示界面",

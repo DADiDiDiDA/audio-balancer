@@ -7,7 +7,6 @@ PKEY_AudioEndpoint_Disable_SysFx = {1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5
 仅修改耳机端点，不改扬声器；并把原值写入备份文件便于恢复。
 """
 import json
-import os
 import subprocess
 import sys
 import time
