@@ -580,6 +580,30 @@ class LoudnessPage(Page):
             "最多提上来多少 dB；提得越多底噪也一起被放大（低于目标 34 dB 不再提升）。", self.st_boost)
         self.add(_two(row_att, self.row_boost))
 
+        # 安静段落保护（v1.14.12）：BGM 垫底 / 过场 / 对白间隙这类「节目内安静片段」
+        # 不再被当成整体偏小声而拉大；整段内容本身偏小声时峰值同样偏低，照常提升。
+        self.st_guard = FloatStepper(
+            _f(self.cfg.get("boost_guard_db"), 8), 0, 24, 1, " dB", 132,
+            fmt=lambda v: ("关闭" if v <= 0 else "%.0f dB" % v))
+        self.st_guard.fChanged.connect(lambda v: self._on_num("boost_guard_db", v))
+        self.row_guard = self.row(
+            "funnel", "安静段落保护",
+            "当前响度比最近一段时间内的最高响度低超过这么多时，"
+            "判定为节目内的安静片段（BGM 垫底、过场、对白间隙），不再向上提升；"
+            "整段内容本身偏小声仍照常提升。0 = 关闭。",
+            self.st_guard)
+        self.st_guardwin = FloatStepper(
+            _f(self.cfg.get("boost_guard_window_s"), 30), 2, 120, 5, " 秒", 132,
+            fmt=lambda v: "最近 %.0f 秒" % v)
+        self.st_guardwin.fChanged.connect(
+            lambda v: self._on_num("boost_guard_window_s", v))
+        self.row_guardwin = self.row(
+            "clock", "峰值记忆时长",
+            "「安静段落保护」回看多久以内的最高响度。越长越保守："
+            "安静段落要持续更久才会被重新提上来。",
+            self.st_guardwin)
+        self.add(_two(self.row_guard, self.row_guardwin))
+
         self.st_ceiling = FloatStepper(
             _f(self.cfg.get("limiter_ceiling_db"), -1), -6, 0, 0.5, " dBTP", 132,
             fmt=lambda v: "%.1f dBTP" % v)
@@ -653,8 +677,15 @@ class LoudnessPage(Page):
         for w in (self.st_target, self.st_att, self.st_ceiling, self.st_pre):
             w.setEnabled(on and not pas)
         self.st_boost.setEnabled(on and not pas and auto)
+        self.st_guard.setEnabled(on and not pas and auto)
+        self.st_guardwin.setEnabled(on and not pas and auto)
         self.row_boost.set_desc(
             "最多提上来多少 dB；提得越多底噪也一起被放大（低于目标 34 dB 不再提升）。"
+            + ("" if auto else "（仅自动电平模式生效）"))
+        self.row_guard.set_desc(
+            "当前响度比最近一段时间内的最高响度低超过这么多时，"
+            "判定为节目内的安静片段（BGM 垫底、过场、对白间隙），不再向上提升；"
+            "整段内容本身偏小声仍照常提升。0 = 关闭。"
             + ("" if auto else "（仅自动电平模式生效）"))
         self.row_range.set_desc(
             "落在这个范围内就不动手，避免一直微调带来的呼吸感。"
@@ -673,6 +704,8 @@ class LoudnessPage(Page):
             self.st_range.setFValue(_f(self.cfg.get("target_range_db"), 3))
             self.st_att.setFValue(_f(self.cfg.get("max_attenuation_db"), 20))
             self.st_boost.setFValue(_f(self.cfg.get("max_boost_db"), 12))
+            self.st_guard.setFValue(_f(self.cfg.get("boost_guard_db"), 8))
+            self.st_guardwin.setFValue(_f(self.cfg.get("boost_guard_window_s"), 30))
             self.st_ceiling.setFValue(_f(self.cfg.get("limiter_ceiling_db"), -1))
             self.st_pre.setFValue(_f(self.cfg.get("pre_gain_db"), 0))
             self.tg_pass.setChecked(_b(self.cfg.get("passthrough", False)))

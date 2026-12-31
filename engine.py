@@ -20,6 +20,7 @@ import queue
 import threading
 import time
 import traceback
+from collections import deque
 
 import ctypes
 
@@ -324,7 +325,8 @@ def volume_curve(v, ref=0.20, max_db=10.0):
 
 
 def desired_gain(mode, target, rng, lufs, max_att, max_boost,
-                 low_knee=None, knee_width=10.0):
+                 low_knee=None, knee_width=10.0,
+                 peak_lufs=None, guard_db=None):
     """输入响度 → 需要的增益（dB）。
 
     auto（自动电平）：目标是**区间** target ± rng。
@@ -337,6 +339,13 @@ def desired_gain(mode, target, rng, lufs, max_att, max_boost,
         low_knee + knee_width 线性恢复。原因：无差别放大弱信号会把底噪、
         呼吸声、环境噪声一起抬起来，听感"脏"。用拐点而不是噪声门：
         噪声门有检测延迟和开合过渡，反而更容易被听出来。
+
+    近期峰值护栏（v1.14.12）：
+        peak_lufs 是最近若干秒内（只记有声块）的最高短期响度，guard_db 是
+        允许的落差。当前 lufs 比峰值低超过 guard_db 时，说明这是同一段节目
+        里突然安静下来的片段（BGM 垫底、对白间隙、剧情过场），不是「整段内容
+        本身偏小声」——此时正向增益压到 0（衰减照常）。整段都偏小声时峰值
+        同样偏低、落差很小，提升不受影响。guard_db 为 None/0 时关闭护栏。
     """
     if mode == "auto":
         err = target - lufs
@@ -351,10 +360,42 @@ def desired_gain(mode, target, rng, lufs, max_att, max_boost,
         k = (float(lufs) - float(low_knee)) / max(float(knee_width), 1e-6)
         k = 0.0 if k <= 0.0 else (1.0 if k >= 1.0 else k)
         gain *= k
+    if gain > 0.0 and guard_db is not None and peak_lufs is not None:
+        try:
+            gdb = float(guard_db)
+            headroom = float(peak_lufs) - float(lufs)
+        except (TypeError, ValueError):
+            gdb, headroom = 0.0, 0.0
+        if gdb > 0.0 and headroom > gdb:
+            gain = min(gain, 0.0)
     return gain
 
 
-def agc_step(state, desired, warm, dt, attack, release, auto):
+def peak_track(hist, now_t, lufs, window_s, gate_lufs=-70.0):
+    """维护「最近 window_s 秒内的最高短期响度」历史，返回窗口内峰值（没有则 None）。
+
+    hist: deque，元素为 (时间, 响度)。只把有声块（lufs >= gate_lufs）计入：
+    静音既不该成为峰值，也不该顶掉之前的峰值——让旧峰值按时间自然过期即可。
+    给 desired_gain 的「近期峰值提升护栏」提供输入（v1.14.12）。
+    """
+    try:
+        lv = float(lufs)
+    except (TypeError, ValueError):
+        lv = float("nan")
+    if lv == lv and abs(lv) != float("inf") and lv >= float(gate_lufs):
+        hist.append((float(now_t), lv))
+    cutoff = float(now_t) - max(float(window_s), 0.0)
+    while hist and hist[0][0] < cutoff:
+        hist.popleft()
+    best = None
+    for _t, v in hist:
+        if best is None or v > best:
+            best = v
+    return best
+
+
+def agc_step(state, desired, warm, dt, attack, release, auto,
+             boost_debounce=0.0, boost_ramp=0.0, ramp_scale=0.3):
     """把「目标增益」平滑成当前增益，返回新增益（state 里存 gain / fresh）。
 
     为什么要有 fresh（v1.8.8）：
@@ -366,6 +407,13 @@ def agc_step(state, desired, warm, dt, attack, release, auto):
       现在：启动与恢复时把 gain 保留成「上次的衰减值」（绝不为正），并置 fresh；
       第一段真正有声的音频如果算出来要衰减，就直接落位（块内线性过渡，没有台阶），
       不再先响 0.4 秒；要提升时仍然走慢释放，不会突然变响。
+
+    提升侧保护（v1.14.12，只影响 auto 模式下的正向提升，衰减与从衰减恢复不受影响）：
+      boost_debounce：要开始把增益提到 0 dB 以上之前，先连续观察这么久（秒）；
+          中途不再需要提升就清零。短暂的安静间隙（换气、对白间停顿）来不及
+          把 BGM / 环境声拉起来。
+      boost_ramp / ramp_scale：确认提升后的前 boost_ramp 秒只走 ramp_scale 比例
+          的提升量，之后才给满，避免一进入安静段增益就被顶上去。
     """
     gain = float(state.get("gain", 0.0))
     if state.get("fresh"):
@@ -376,6 +424,26 @@ def agc_step(state, desired, warm, dt, attack, release, auto):
         if warm >= 0.4:
             # 升温结束都没轮到衰减 → 以后按正常节奏平滑，别一直保留「直落」特权
             state["fresh"] = False
+    rising = desired > gain + 1e-9
+    boosting = bool(auto) and rising and desired > 0.0
+    if boosting:
+        waited = float(state.get("boost_wait", 0.0)) + dt
+        state["boost_wait"] = waited
+        if boost_debounce > 0.0 and waited < boost_debounce:
+            # 还在观察期：先不动（不是把当前增益拉回去），等确认是持续偏小声再说
+            state["boost_elapsed"] = 0.0
+            state["gain"] = gain
+            return gain
+    else:
+        state["boost_wait"] = 0.0
+    if boosting and boost_ramp > 0.0:
+        elapsed = float(state.get("boost_elapsed", 0.0))
+        if elapsed < boost_ramp:
+            k = min(max(float(ramp_scale), 0.0), 1.0)
+            desired = gain + (desired - gain) * k
+        state["boost_elapsed"] = elapsed + dt
+    elif not boosting:
+        state["boost_elapsed"] = 0.0
     tau = attack if desired < gain else release
     if auto and desired >= gain:
         tau = max(tau, 1.2)               # 提上来要慢，避免抽吸感
@@ -1137,6 +1205,11 @@ class Engine:
         state = {"gain": 0.0, "lufs": -70.0, "underrun": 0, "warm": 0.0,
                  # fresh：启动/静音恢复后的第一段音频，允许「要衰减就直接落位」
                  "fresh": True,
+                 # v1.14.12 提升护栏：t 为引擎内累计时间（秒），peak_hist 记
+                 # 最近若干秒内有声块的短期响度；boost_wait / boost_elapsed
+                 # 是提升去抖与软起的计时（agc_step 维护）
+                 "t": 0.0, "peak_hist": deque(),
+                 "boost_wait": 0.0, "boost_elapsed": 0.0,
                  "win_vol": 1.0,
                  # Windows 音量：每块都去读端点音量是 200 次/秒 COM 调用，
                  # 改成每 100ms 读一次，人耳完全感觉不到延迟，CPU 省一大截
@@ -1452,6 +1525,7 @@ class Engine:
                         # 测量在增益之前：闭环天然稳定
                         state["lufs"] = float(meter.update(kw.process(x)))
                         state["warm"] += blk / float(SR)
+                        state["t"] = float(state.get("t", 0.0)) + blk / float(SR)
 
                         # 程序增强副本：测量之后才叠加（AGC 看不到它，不会拉回），
                         # 与主链同参数的 dc2/eq2 处理后再与主信号相加，一起过 AGC
@@ -1512,6 +1586,17 @@ class Engine:
                             auto = str(cfg.get("level_mode", "auto")).lower() != "limit"
                             target = self._num(cfg, "target_lufs", -18, -40, -8)
                             max_att = self._num(cfg, "max_attenuation_db", 20, 0, 40)
+                            # 近期峰值护栏（v1.14.12）：每个非直通块都维护历史，
+                            # 用最近 window 秒内出现过的最高短期响度判断当前是不是
+                            # 「节目内的安静片段」；护栏只在自动电平的正向提升上生效
+                            guard_db = self._num(cfg, "boost_guard_db", 8.0, 0.0, 24.0)
+                            guard_win = self._num(cfg, "boost_guard_window_s",
+                                                  30.0, 2.0, 120.0)
+                            hist = state.get("peak_hist")
+                            if hist is None:
+                                hist = state["peak_hist"] = deque()
+                            peak_lufs = peak_track(hist, state["t"], state["lufs"],
+                                                   guard_win, gate_lufs=gate)
                             if not enabled or state["lufs"] < gate:
                                 desired = 0.0
                             else:
@@ -1526,7 +1611,8 @@ class Engine:
                                     self._num(cfg, "max_boost_db", 12, 0, 30),
                                     low_knee=knee,
                                     knee_width=self._num(cfg, "low_knee_width_db",
-                                                         10.0, 1.0, 40.0))
+                                                         10.0, 1.0, 40.0),
+                                    peak_lufs=peak_lufs, guard_db=guard_db)
                                 if state["warm"] < 0.4:
                                     # 升温期（测量窗口还没填满）只允许压、不允许提：
                                     # 以前这段整个按 0 dB 放，响的内容会先大 0.4 秒
@@ -1534,8 +1620,13 @@ class Engine:
 
                             attack = self._num(cfg, "gain_attack_ms", 120, 5, 3000) / 1000.0
                             release = self._num(cfg, "gain_release_ms", 900, 50, 8000) / 1000.0
+                            debounce = self._num(cfg, "boost_debounce_ms",
+                                                 500.0, 0.0, 3000.0) / 1000.0
+                            bramp = self._num(cfg, "boost_ramp_ms",
+                                              500.0, 0.0, 5000.0) / 1000.0
                             gain = agc_step(state, desired, state["warm"],
-                                            blk / float(SR), attack, release, auto)
+                                            blk / float(SR), attack, release, auto,
+                                            boost_debounce=debounce, boost_ramp=bramp)
 
                             # 增益按样本线性过渡：块间没有台阶，就不会有拉链噪声
                             y = apply_gain_ramp(

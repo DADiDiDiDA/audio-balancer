@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.11"`（对应 `update.md` 的 v1.14.11 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.12"`（对应 `update.md` 的 v1.14.12 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
@@ -168,6 +168,7 @@ python verify_preset.py && python verify_program_boost.py
 python verify_persist.py           # 配置持久化、静音恢复、归一化（覆盖面最广）
 python verify_rdp.py && python verify_scope.py && python verify_version_handshake.py
 python verify_device_busy.py       # 设备被独占 0x8889000A 识别/短重试/不误切设备（v1.14.11）
+python verify_boost_guard.py       # 近期峰值提升护栏 / 提升去抖与软起（v1.14.12）
 python verify_device_switch.py && python verify_watchdog.py && python verify_spawn_ui_145.py
 python verify_demo_audio.py        # 示范音频波形/主音/WAV 往返/缓存（v1.14.9）
 # 3) 界面与端到端
@@ -406,6 +407,15 @@ Tk 版仍在（`TK_UI=1` 可回退，Qt 启动异常时也会自动降级）。T
   `clamp((lufs - (target-34)) / 10, 0, 1)`——比目标低 34 dB 以上完全不给提升，
   往上 10 dB 内线性恢复。为什么不用噪声门：门要检测、要开合过渡，反而更容易被听出来；
   拐点只是在增益层面"不给提升"，没有开关动作。配置项 `low_knee_db`（0=关闭）。
+- **安静段落不提升：近期峰值护栏 + 提升去抖/软起（v1.14.12）**：`peak_track()` 维护最近
+  `boost_guard_window_s`（默认 30s）内**有声块**的最高短期响度（低于静音门限的块不入账，
+  旧峰值按时间过期）；`desired_gain(..., peak_lufs, guard_db)` 在当前 lufs 比峰值低超过
+  `boost_guard_db`（默认 8 dB，0=关闭）时把正向增益压到 0——同一段节目里突然安静下来的
+  片段（BGM 垫底、对白间隙、过场）不再被当成整体偏小声拉大；整段内容都偏小声时峰值同样
+  偏低、落差小，提升不受影响。`agc_step(..., boost_debounce, boost_ramp)` 只在 auto 模式的
+  正向提升（desired>0 且上升）生效：先连续观察 `boost_debounce_ms`（0.5s），确认后前
+  `boost_ramp_ms`（0.5s）只走 30% 提升量；衰减与从衰减恢复不受影响，`fresh` 语义不变。
+  回归：`verify_boost_guard.py`（47 项，含对白→BGM→对白场景仿真与护栏关闭对照）。
 - **限幅用前瞻真峰值，而不是波形整形（v1.8.0）**：原先 `soft_limit` 是对每个采样做
   tanh 软膝——它会把峰顶压扁，增益提得多、限幅长期工作时听感发毛、动态被压扁，
   而且只看采样点，采样间峰值（fs/4 处可差 1 dB 以上）照样会在转码后削波。
