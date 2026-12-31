@@ -306,4 +306,6 @@ def run_ui():
 
 
 if __name__ == "__main__":
+    import diag
+    diag.install_crash_hook("ui")
     run_ui()

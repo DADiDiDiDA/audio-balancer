@@ -120,6 +120,16 @@ DEFAULTS = {
     "sched_start_preset": "",
     "sched_end": "07:00",
     "sched_end_preset": "平直",
+    # 周末独立规则（v1.14.18）：开启后周六 / 周日使用下面这套时刻与预设，其余同上。
+    "sched_weekend_enabled": False,
+    "sched_weekend_start": "23:00",
+    "sched_weekend_start_preset": "",
+    "sched_weekend_end": "07:00",
+    "sched_weekend_end_preset": "平直",
+    # 全局快捷键（v1.14.18）：如 "Ctrl+Alt+M"；空 = 不注册。界面进程注册。
+    "hotkey_toggle": "",
+    "hotkey_mute": "",
+    "hotkey_next_preset": "",
     # 设备
     "input_device": "",
     "output_device": "",
@@ -739,6 +749,58 @@ def _file_lock(path, timeout=2.0):
             pass
 
 
+# ---- 配置自动轮换备份（v1.14.18）----
+BACKUP_COUNT = 3
+
+
+def _rotate_backups(path):
+    """保存前把旧配置轮转进 .bak1（最新）→ .bak2 → .bak3，丢最旧的。"""
+    try:
+        import shutil
+        for i in range(BACKUP_COUNT, 0, -1):
+            src = path if i == 1 else "%s.bak%d" % (path, i - 1)
+            dst = "%s.bak%d" % (path, i)
+            if os.path.exists(src):
+                if i == BACKUP_COUNT and os.path.exists(dst):
+                    try:
+                        os.unlink(dst)
+                    except OSError:
+                        pass
+                shutil.copy2(src, dst)
+    except Exception:
+        pass        # 备份失败不能挡住正常保存
+
+
+def backup_paths(path):
+    """现有备份文件列表（新 → 旧）。"""
+    out = []
+    for i in range(1, BACKUP_COUNT + 1):
+        p = "%s.bak%d" % (path, i)
+        if os.path.exists(p):
+            out.append(p)
+    return out
+
+
+def restore_backup(path, index=1):
+    """把 .bakN 恢复成配置文件（先 quarantined 现有文件由调用方决定）。
+
+    成功返回 True；备份不存在 / 读不动返回 False。
+    """
+    src = "%s.bak%d" % (path, index)
+    if not os.path.exists(src):
+        return False
+    try:
+        with open(src, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return False
+        import shutil
+        shutil.copy2(src, path)
+        return True
+    except Exception:
+        return False
+
+
 class Config:
     def __init__(self, path=None, autosave_delay=0.4):
         # 会话隔离（v1.12.0）：independent 下非本机会话用自己的 config.sessionN.json。
@@ -1012,6 +1074,8 @@ class Config:
                 fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
+                if os.path.exists(self.path):
+                    _rotate_backups(self.path)
                 os.replace(tmp, self.path)
                 tmp = None
                 with self._lock:

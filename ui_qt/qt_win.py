@@ -209,6 +209,12 @@ class MainWindow(QWidget):
         threading.Thread(target=self._watch_events, daemon=True).start()
 
         QTimer.singleShot(300, self._poll)
+        # 全局快捷键（v1.14.18）：配置变化时自动重注册（_poll 每拍幂等检查）
+        from hotkeys import HotkeyManager
+        self._hk = HotkeyManager(self)
+        self._hk.triggered.connect(self._on_hotkey)
+        self._hk_sig = None
+        self._apply_hotkeys()
         if start_hidden:
             self.hide()
 
@@ -554,6 +560,61 @@ class MainWindow(QWidget):
             if age > 15:
                 # 核心没了/卡死：界面跟着退（与 Tk 版一致）
                 self.close()
+        try:
+            self._apply_hotkeys()      # 幂等：只在配置变化时重注册
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 全局快捷键
+    def _apply_hotkeys(self) -> None:
+        mapping = {}
+        for k in ("hotkey_toggle", "hotkey_mute", "hotkey_next_preset"):
+            v = str(self.cfg.get(k, "") or "").strip()
+            if v:
+                mapping[k] = v
+        sig = tuple(sorted(mapping.items()))
+        if sig == getattr(self, "_hk_sig", None):
+            return
+        self._hk_sig = sig
+        self._hk.apply(mapping)
+        got = set(self._hk.registered_names())
+        failed = [mapping[k] for k in mapping if k not in got]
+        if failed:
+            self.notify("快捷键被系统占用或无效：%s" % "、".join(failed), ok=False)
+
+    def _on_hotkey(self, name: str) -> None:
+        if name == "hotkey_toggle":
+            cur = bool(self.cfg.get("enabled", True))
+            self.cfg.update({"enabled": not cur}, force=True)
+            self.notify("响度均衡：%s" % ("已开启" if not cur else "已关闭"))
+        elif name == "hotkey_mute":
+            cur = bool(self.cfg.get("mute_enabled", True))
+            self.cfg.update({"mute_enabled": not cur}, force=True)
+            self.notify("自动静音：%s" % ("已开启" if not cur else "已关闭"))
+        elif name == "hotkey_next_preset":
+            self._cycle_eq_preset()
+
+    def _cycle_eq_preset(self) -> None:
+        """在全部 EQ 预设（内置 + 我的预设）间循环切换并开启频率均衡。"""
+        from presets import EQ_PRESETS
+        customs = self.cfg.get("eq_custom_presets")
+        customs = customs if isinstance(customs, dict) else {}
+        names = ([n for n, _s, _d in EQ_PRESETS if n != "自定义"]
+                 + [str(k) for k in customs.keys()])
+        if not names:
+            return
+        cur = str(self.cfg.get("eq_preset", "") or "")
+        try:
+            i = names.index(cur)
+        except ValueError:
+            i = -1
+        name = names[(i + 1) % len(names)]
+        spec = eq_spec_for(name, customs)
+        if spec is None:
+            spec = [0.0] * 10
+        self.cfg.update({"eq_gains": list(spec), "eq_preset": name,
+                         "eq_enabled": True}, force=True)
+        self.notify("EQ 预设：%s" % name)
 
     def _check_core_version(self, st: dict) -> None:
         """界面与核心版本不一致时提示一次。
@@ -620,16 +681,20 @@ class MainWindow(QWidget):
             self._sched_phase = None
             return
         now = time.localtime()
+        # 周末独立规则（v1.14.18）：开启且今天周六 / 周日时用 sched_weekend_* 这套
+        wk = (bool(cfg.get("sched_weekend_enabled", False))
+              and now.tm_wday >= 5)
+        pfx = "sched_weekend_" if wk else "sched_"
         ph = sched_phase(now.tm_hour * 60 + now.tm_min,
-                         str(cfg.get("sched_start", "") or ""),
-                         str(cfg.get("sched_end", "") or ""))
+                         str(cfg.get(pfx + "start", "") or ""),
+                         str(cfg.get(pfx + "end", "") or ""))
         if ph is None or ph == self._sched_phase:
             return
         first = self._sched_phase is None
         self._sched_phase = ph
         if first:
             return                      # 启动只认相位，不补切
-        key = "sched_start_preset" if ph == "night" else "sched_end_preset"
+        key = pfx + ("start_preset" if ph == "night" else "end_preset")
         name = str(cfg.get(key, "") or "").strip()
         if not name:
             return                      # 该时刻没配预设 = 不切换

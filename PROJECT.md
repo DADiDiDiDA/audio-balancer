@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.17"`（对应 `update.md` 的 v1.14.16 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.18"`（对应 `update.md` 的 v1.14.18 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
@@ -76,11 +76,14 @@
 | `autostart.py` | 开机自启注册表读写与便携路径自愈 `repair()` | `repair()`、`is_enabled()` |
 | `procdesc.py` | 进程名 → exe 文件说明（退回 ProductName / 目录名），内存缓存 + 磁盘缓存 | `describe()` |
 | `presets.py` | 两套界面共享纯数据：`VERSION`、`LOUD_PRESETS`、`EQ_PRESETS`、`EQ_PRESET_MAP`、`RESERVED_EQ_PRESET_NAMES`（v1.14.15）、`EQ_BAND_LABELS`；v1.14.16 起新增 `BUILTIN_EFFECT_CHOICES` / `effect_choices(custom_names)`（程序音效选项 = 内置 + 自定义预设名）与 `eq_spec_for(name, custom_presets)`（内置优先、其次查 `eq_custom_presets`，返回 10 float 或 None），`engine._eq_targets()` 改经它解析——程序音效绑定自定义预设同样生效 | `:13` 起 |
+| `hotkeys.py` | 全局快捷键（v1.14.18）：`parse_hotkey` / `normalize_hotkey` 解析与规范化，`HotkeyManager` 用 Win32 `RegisterHotKey` 在独立线程接收并按名字分发回调 | `parse_hotkey()`、`normalize_hotkey()`、`HotkeyManager` |
+| `diag.py` | 统一诊断（v1.14.18）：`log_dir()`、`install_crash_hook()`（未捕获异常写 `crash.log`，>1MB 轮转）、`collect()`（最近 7 天日志 + 脱敏配置摘要打 zip）、`open_log_dir()` | `log_dir()`、`install_crash_hook()`、`collect()`、`redact()` |
 | `demo_audio.py` | 内置示范音频（v1.14.9）：numpy 合成约 9.6 秒 C 大调柔和琶音旋律（钢琴风 + 弦乐感 pad），48 kHz/16-bit/立体声、峰值约 -9.9 dBFS；缓存 `config_dir()/demo_audio_v1.wav`（写不进回落临时目录）；`ensure_demo_wav()` 只生成文件，播放由 UI 的 winsound 负责 | `build_demo_samples()` `:88`、`ensure_demo_wav()` `:174`、`default_demo_wav_path()` `:162`、`duration_ms()` `:84` |
 | `ui_main.py` | UI 进程入口，状态代理、命令队列、配置 mtime 轮询，默认拉 Qt、`TK_UI=1` 回退 Tk | `run_ui()` `:225`、`_watch_status()` `:108` |
 | `ui_qt/` | 默认 Qt 界面：`qt_win`（主窗口/六页导航）、`qt_pages`（六页）、`qt_widgets`/`qt_extra`（控件/EQ 曲线/推子）、`qt_theme`（三套皮肤×明暗）、`qt_backdrop`（壁纸模糊） | `qt_win.py:33 NAV`、`_poll()` `:517`、`_poll_config()` `:591`、`_update_logo()` `:368` |
 | `gui.py` / `ui_kit.py` / `theme.py` / `chrome.py` | Tk 回退界面（非默认）：自绘卡片/控件、亚克力与 DWM 着色、去系统标题栏保留原生拖动 | `gui.py`（`TK_UI=1`）、`chrome.py` |
 | `verify_*.py` | 23 个回归/自检脚本（见 §8），不参与打包 | 各文件 main |
+| `verify_smoke.py` / `check_docs.py` | 常驻一键回归冒烟（ruff + 文档一致性 + 纯逻辑 / 诊断包断言）与文档版本一致性校验，不参与打包 | 各文件 main |
 | `音频均衡器.spec` | PyInstaller onedir 打包（v1.14.8 起）：`EXE(exclude_binaries=True)` + `COLLECT(contents_directory="_internal")`，从 `presets.py` 读版本打进资源、显式列 `ui_qt.*`、`upx=False` | `:13`、`hiddenimports` |
 
 ## 4. 关键不变量（改代码前必须看）
@@ -156,6 +159,8 @@
 环境：Windows、Python 3，依赖 `numpy soundcard pycaw comtypes psutil pystray Pillow PySide6 pyinstaller`。
 
 ```bash
+# 0) 一键冒烟（ruff + 文档一致性 + 关键纯逻辑，约 1 秒）
+python verify_smoke.py
 # 1) 语法与静态守卫（改 engine.py 后必跑）
 python -m py_compile *.py ui_qt/*.py
 python verify_engine.py            # AST 守卫：变量遮蔽/吞异常

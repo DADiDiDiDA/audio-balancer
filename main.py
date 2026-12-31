@@ -15,6 +15,7 @@ import traceback
 
 import ipc
 import autostart
+import diag
 import handshake
 import muter as muter_mod          # noqa: F401 先 import：pycaw(comtypes) 必须先于 soundcard
 import session
@@ -472,6 +473,49 @@ def build_tray(config, stop):
         ipc.set_event(ipc.EV_UI_QUIT)
         stop.set()
 
+    # 托盘迷你控制面板（v1.14.18）：EQ 预设在托盘里直接切换（内置 + 我的预设）
+    def _set_eq_preset(name):
+        from presets import eq_spec_for
+        if not name:
+            config.update({"eq_enabled": False}, force=True)
+            return
+        customs = config.get("eq_custom_presets")
+        customs = customs if isinstance(customs, dict) else {}
+        spec = eq_spec_for(name, customs)
+        if spec is None:
+            spec = [0.0] * 10
+        config.update({"eq_gains": list(spec), "eq_preset": name,
+                       "eq_enabled": True}, force=True)
+
+    def _eq_menu_items():
+        from presets import EQ_PRESETS
+        on = bool(config.get("eq_enabled", False))
+        cur = str(config.get("eq_preset", "") or "")
+
+        def checked_for(n):
+            return lambda i: on and cur == n
+
+        items = []
+        for n, _s, _d in EQ_PRESETS:
+            if n == "自定义":
+                continue
+            items.append(MenuItem(
+                "EQ：%s" % n,
+                lambda icon, it, _n=n: _set_eq_preset(_n),
+                checked=checked_for(n)))
+        customs = config.get("eq_custom_presets")
+        if isinstance(customs, dict):
+            for n in customs:
+                items.append(MenuItem(
+                    "EQ：%s" % str(n),
+                    lambda icon, it, _n=str(n): _set_eq_preset(_n),
+                    checked=checked_for(str(n))))
+        items.append(Menu.SEPARATOR)
+        items.append(MenuItem(
+            "关闭频率均衡", lambda i, it: _set_eq_preset(""),
+            checked=lambda i: not on))
+        return items
+
     menu = Menu(
         MenuItem("打开主界面", show, default=True),
         Menu.SEPARATOR,
@@ -479,6 +523,7 @@ def build_tray(config, stop):
                  checked=lambda i: bool(config.get("enabled", True))),
         MenuItem("自动静音", toggle_mute,
                  checked=lambda i: bool(config.get("mute_enabled", True))),
+        MenuItem("EQ 预设", Menu(_eq_menu_items)),
         MenuItem("远程桌面：独立运行", toggle_rdp,
                  checked=lambda i: bool(config.get("session_policy") == "independent")),
         Menu.SEPARATOR,
@@ -1050,6 +1095,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # 统一崩溃日志：未捕获异常追加进 config 目录的 crash.log（诊断包会自动带上）
+    diag.install_crash_hook("core")
     try:
         main()
     except Exception:

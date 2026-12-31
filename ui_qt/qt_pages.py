@@ -15,12 +15,13 @@ import os
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QPainter, QPainterPath
+from PySide6.QtGui import QFont, QKeySequence, QPainter, QPainterPath, QShortcut
 from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
 
 import autostart
+import diag
 import ipc
 import procdesc
 from config import DEFAULTS, apply_transfer, export_transfer, preview_transfer
@@ -747,9 +748,20 @@ class LoudnessPage(Page):
 class EqPage(Page):
     def __init__(self, host):
         super().__init__(host)
+        self._undo_stack = []       # 撤销栈：变更前的 eq_gains 快照（v1.14.18）
+        self._redo_stack = []
+        self._undo_ts = 0.0         # 同一推子 0.8s 内的连续拖动算一步
+        self._undo_band = None
         self._build()
+        for seq, fn in (("Ctrl+Z", self._undo),
+                        ("Ctrl+Shift+Z", self._redo),
+                        ("Ctrl+Y", self._redo)):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
         self.v.addStretch(1)
         self.sync_from_config()
+        self._refresh_undo_btns()
 
     def _gains(self) -> list[float]:
         raw = self.cfg.get("eq_gains", None)
@@ -918,14 +930,81 @@ class EqPage(Page):
         hm2.addLayout(gs, 0)
         hm2.addStretch(1)
         cs.lay.addLayout(hm2)
+        # 周末独立规则（v1.14.18）：周六 / 周日使用另一套时刻与预设
+        wbar = QHBoxLayout()
+        wbar.setContentsMargins(12, 4, 2, 0)
+        wbar.setSpacing(8)
+        self.tg_sched_wk = ToggleSwitch(
+            _b(self.cfg.get("sched_weekend_enabled", False)))
+        self.tg_sched_wk.toggled.connect(self._on_sched_wk)
+        wbar.addWidget(self.tg_sched_wk, 0)
+        wbar.addWidget(_lbl("周末（周六 / 周日）使用独立规则", 11, "text_muted"), 0)
+        wbar.addStretch(1)
+        cs.lay.addLayout(wbar)
+        gws = QGridLayout()
+        gws.setHorizontalSpacing(10)
+        gws.setVerticalSpacing(8)
+        gws.addWidget(_lbl("开始时刻", 11, "text_muted"), 0, 0)
+        self.ed_wk_start = QLineEdit(
+            str(self.cfg.get("sched_weekend_start", "") or ""))
+        self.ed_wk_start.setFixedSize(64, 30)
+        self.ed_wk_start.setAlignment(Qt.AlignCenter)
+        self.ed_wk_start.setPlaceholderText("23:00")
+        self.ed_wk_start.editingFinished.connect(
+            lambda: self._on_sched_time("sched_weekend_start", self.ed_wk_start))
+        gws.addWidget(self.ed_wk_start, 0, 1)
+        gws.addWidget(_lbl("套用", 11, "text_muted"), 0, 2)
+        self.cb_wk_start = ThemedCombo([], "", width=140)
+        self.cb_wk_start.changed.connect(
+            lambda name: self._set("sched_weekend_start_preset", name))
+        gws.addWidget(self.cb_wk_start, 0, 3)
+        gws.addWidget(_lbl("结束时刻", 11, "text_muted"), 1, 0)
+        self.ed_wk_end = QLineEdit(
+            str(self.cfg.get("sched_weekend_end", "") or ""))
+        self.ed_wk_end.setFixedSize(64, 30)
+        self.ed_wk_end.setAlignment(Qt.AlignCenter)
+        self.ed_wk_end.setPlaceholderText("07:00")
+        self.ed_wk_end.editingFinished.connect(
+            lambda: self._on_sched_time("sched_weekend_end", self.ed_wk_end))
+        gws.addWidget(self.ed_wk_end, 1, 1)
+        gws.addWidget(_lbl("恢复", 11, "text_muted"), 1, 2)
+        self.cb_wk_end = ThemedCombo([], "", width=140)
+        self.cb_wk_end.changed.connect(
+            lambda name: self._set("sched_weekend_end_preset", name))
+        gws.addWidget(self.cb_wk_end, 1, 3)
+        gws.setColumnStretch(4, 1)
+        hm3 = QHBoxLayout()
+        hm3.setContentsMargins(12, 2, 2, 4)
+        hm3.addLayout(gws, 0)
+        hm3.addStretch(1)
+        cs.lay.addLayout(hm3)
         self.lbl_sched = _lbl(
-            "预设想清空成「不切换」即可跳过该时刻；只切换预设，不改「启用频率均衡」开关。",
+            "预设想清空成「不切换」即可跳过该时刻；只切换预设，不改「启用频率均衡」开关。"
+            "周末规则开启后，周六 / 周日改用周末这套时刻与预设。",
             11, "text_muted", wrap=True)
         cs.lay.addWidget(self.lbl_sched)
         self.v.addWidget(cs)
 
         self.group("频段增益")
         c2 = Card(padding=16)
+        # 撤销 / 重做（v1.14.18）：拖点与推子误操作可回退
+        ub = QHBoxLayout()
+        ub.setContentsMargins(2, 0, 2, 0)
+        ub.setSpacing(8)
+        self.btn_undo = QPushButton("撤销")
+        self.btn_undo.setObjectName("ghost")
+        self.btn_undo.setFixedHeight(28)
+        self.btn_undo.setToolTip("撤销上一步增益调整（Ctrl+Z）")
+        self.btn_undo.clicked.connect(self._undo)
+        ub.addWidget(self.btn_undo, 0)
+        self.btn_redo = QPushButton("重做")
+        self.btn_redo.setObjectName("ghost")
+        self.btn_redo.setFixedHeight(28)
+        self.btn_redo.setToolTip("重做（Ctrl+Shift+Z / Ctrl+Y）")
+        self.btn_redo.clicked.connect(self._redo)
+        ub.addWidget(self.btn_redo, 0)
+        ub.addStretch(1)
+        c2.lay.addLayout(ub)
         # 左右分栏：左边看响应曲线（也能直接拖点），右边是推子排。
         # 原来曲线在上、十根推子限宽 700 居中，1220 窗口下两侧各空出一大片，
         # 看着像「一窄条漂在卡片中间」。分栏后两块各自撑满，网格与 0 dB 线还对齐。
@@ -1054,6 +1133,9 @@ class EqPage(Page):
     def _on_sched_enabled(self, on: bool):
         self._set("sched_enabled", bool(on))
 
+    def _on_sched_wk(self, on: bool):
+        self._set("sched_weekend_enabled", bool(on))
+
     def _sched_choices(self):
         """定时情景可选预设：不切换 + 全部内置档位 + 我的预设。"""
         customs = list(self._custom_presets().keys())
@@ -1078,9 +1160,17 @@ class EqPage(Page):
             self.tg_sched.setChecked(_b(self.cfg.get("sched_enabled", False)))
             self.ed_sched_start.setText(str(self.cfg.get("sched_start", "") or ""))
             self.ed_sched_end.setText(str(self.cfg.get("sched_end", "") or ""))
+            self.tg_sched_wk.setChecked(
+                _b(self.cfg.get("sched_weekend_enabled", False)))
+            self.ed_wk_start.setText(
+                str(self.cfg.get("sched_weekend_start", "") or ""))
+            self.ed_wk_end.setText(
+                str(self.cfg.get("sched_weekend_end", "") or ""))
             items = self._sched_choices()
             for cb, key in ((self.cb_sched_start, "sched_start_preset"),
-                            (self.cb_sched_end, "sched_end_preset")):
+                            (self.cb_sched_end, "sched_end_preset"),
+                            (self.cb_wk_start, "sched_weekend_start_preset"),
+                            (self.cb_wk_end, "sched_weekend_end_preset")):
                 cur = str(self.cfg.get(key, "") or "")
                 cb.set_items(items)
                 cb.set_value(cur if cur in dict(items) else "")
@@ -1101,11 +1191,59 @@ class EqPage(Page):
         gains = self._gains()
         if abs(gains[i] - v) < 1e-6:
             return
+        self._push_undo(gains, i)       # 变更前快照（同一推子连续拖动合并成一步）
         gains[i] = v
         self._set("eq_gains", gains)
         self.bank.set_value(i, v)
         self.curve.set_gains(gains)
         self._mark_custom()
+        self._refresh_undo_btns()
+
+    # ---------- 撤销 / 重做（v1.14.18） ----------
+    def _push_undo(self, before: list, band=None):
+        now = time.time()
+        if (self._undo_stack and now - self._undo_ts < 0.8
+                and band is not None and band == self._undo_band):
+            self._undo_ts = now          # 同一推子连续拖动：保留最早的快照
+            self._redo_stack.clear()
+            return
+        self._undo_stack.append(list(before))
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self._undo_ts = now
+        self._undo_band = band
+        self._redo_stack.clear()
+
+    def _apply_gains(self, gains: list):
+        gains = [max(-EQ_LIMIT, min(EQ_LIMIT, float(x))) for x in gains[:10]]
+        while len(gains) < 10:
+            gains.append(0.0)
+        self.cfg.update({"eq_gains": gains, "eq_preset": "custom"}, force=True)
+        self.bank.set_gains(gains)
+        self.curve.set_gains(gains)
+        self._mark_custom()
+
+    def _undo(self):
+        if not self._undo_stack:
+            return
+        self._undo_band = None
+        self._redo_stack.append(self._gains())
+        self._apply_gains(self._undo_stack.pop())
+        self._refresh_undo_btns()
+
+    def _redo(self):
+        if not self._redo_stack:
+            return
+        self._undo_band = None
+        self._undo_stack.append(self._gains())
+        self._apply_gains(self._redo_stack.pop())
+        self._refresh_undo_btns()
+
+    def _refresh_undo_btns(self):
+        if hasattr(self, "btn_undo"):
+            self.btn_undo.setEnabled(bool(self._undo_stack))
+        if hasattr(self, "btn_redo"):
+            self.btn_redo.setEnabled(bool(self._redo_stack))
 
     def _sync_gains(self):
         gains = self._gains()
@@ -2323,12 +2461,69 @@ class AboutPage(Page):
         b_import.setFixedHeight(32)
         b_import.clicked.connect(self._import_config)
         bh.addWidget(b_import, 0)
+        self.b_restore = QPushButton("恢复最近备份")
+        self.b_restore.setObjectName("ghost")
+        self.b_restore.setFixedHeight(32)
+        self.b_restore.setToolTip("把配置恢复成上一次自动轮换备份（.bak1）的内容")
+        self.b_restore.clicked.connect(self._restore_backup)
+        bh.addWidget(self.b_restore, 0)
         bh.addStretch(1)
         self.v.addWidget(btns)
         self.v.addWidget(_lbl(
             "「导出配置…」会把「我的预设」、均衡设置与程序音效/程序增强存成一个文件；"
             "「导入配置…」把文件合并进当前配置（同名预设以文件为准），"
-            "设备、响度、主题等本机设置不受影响。",
+            "设备、响度、主题等本机设置不受影响。"
+            "每次保存前旧配置自动轮换备份 3 份（.bak1 最新），配置写坏时可用「恢复最近备份」回退。",
+            11, "text_muted", wrap=True))
+
+        # 日志与诊断（v1.14.18）：统一日志位置 + 一键导出脱敏诊断包
+        self.group("日志与诊断")
+        self.log_path_lbl = _lbl(diag.log_dir(), 11, "text_muted", wrap=True)
+        self.v.addWidget(self.log_path_lbl)
+        logbtns = QWidget()
+        lh = QHBoxLayout(logbtns)
+        lh.setContentsMargins(2, 0, 2, 0)
+        lh.setSpacing(8)
+        b_logdir = QPushButton("打开日志目录")
+        b_logdir.setObjectName("ghost")
+        b_logdir.setFixedHeight(32)
+        b_logdir.clicked.connect(self._open_log_dir)
+        lh.addWidget(b_logdir, 0)
+        b_diag = QPushButton("导出诊断包…")
+        b_diag.setObjectName("ghost")
+        b_diag.setFixedHeight(32)
+        b_diag.setToolTip("把最近 7 天的日志与脱敏后的配置摘要打成 zip，便于反馈问题")
+        b_diag.clicked.connect(self._export_diag)
+        lh.addWidget(b_diag, 0)
+        lh.addStretch(1)
+        self.v.addWidget(logbtns)
+        self.v.addWidget(_lbl(
+            "核心与界面进程的日志、未捕获异常（crash.log）都写在这个目录；"
+            "「导出诊断包…」只收最近 7 天的日志与脱敏后的配置摘要"
+            "（token / webhook / 密码等自动替换为 ***）。",
+            11, "text_muted", wrap=True))
+
+        # 全局快捷键（v1.14.18）
+        self.group("全局快捷键")
+        self.hk_edits = {}
+        for key, title, desc in (
+            ("hotkey_toggle", "切换响度均衡",
+             "全局按下时开 / 关「响度均衡」，如 Ctrl+Alt+M；留空不注册。"),
+            ("hotkey_mute", "切换自动静音",
+             "全局按下时开 / 关「自动静音」；留空不注册。"),
+            ("hotkey_next_preset", "切换到下一个 EQ 预设",
+             "在内置档位与「我的预设」间循环切换（并自动开启频率均衡）；留空不注册。"),
+        ):
+            le = QLineEdit(str(self.cfg.get(key, "") or ""))
+            le.setFixedWidth(170)
+            le.setPlaceholderText("如 Ctrl+Alt+M")
+            le.editingFinished.connect(
+                lambda k=key, e=le: self._on_hotkey_edit(k, e))
+            self.hk_edits[key] = le
+            self.row("eq", title, desc, le)
+        self.v.addWidget(_lbl(
+            "格式：修饰键 Ctrl / Alt / Shift / Win + 主键（字母、数字、F1-F12、常用符号）。"
+            "热键冲突或系统保留的组合会被 Windows 拒绝，窗口日志里会有提示。",
             11, "text_muted", wrap=True))
 
         self.v.addWidget(_lbl(
@@ -2370,6 +2565,25 @@ class AboutPage(Page):
         except Exception:
             self.host.notify("打不开文件夹", ok=False)
 
+    def _open_log_dir(self):
+        if not diag.open_log_dir():
+            self.host.notify("打不开日志目录", ok=False)
+
+    def _export_diag(self):
+        """导出脱敏诊断包（v1.14.18）：最近 7 天日志 + 配置摘要，不含明文凭据。"""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出诊断包", diag.default_export_path(), "ZIP 压缩包 (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            out = diag.collect(path)
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", "没能生成诊断包：%s" % e)
+            return
+        self.host.notify("已导出诊断包：%s" % out)
+
     def _export_config(self):
         default_name = "音频均衡器配置-%s.json" % time.strftime("%Y%m%d")
         path, _ = QFileDialog.getSaveFileName(
@@ -2387,6 +2601,58 @@ class AboutPage(Page):
             return
         n = len((obj.get("data") or {}).get("eq_custom_presets") or {})
         self.host.notify("已导出配置（含 %d 个自定义预设）" % n)
+
+    def _on_hotkey_edit(self, key: str, le: QLineEdit):
+        """快捷键输入完成：规范化 / 校验并保存（v1.14.18）。"""
+        from hotkeys import normalize_hotkey, parse_hotkey
+        raw = le.text().strip()
+        if not raw:
+            if str(self.cfg.get(key, "") or ""):
+                self._set(key, "")
+            le.setText("")
+            return
+        if parse_hotkey(raw) is None:
+            self.host.notify("快捷键格式不对：应为 修饰键+主键，如 Ctrl+Alt+M", ok=False)
+            le.setText(str(self.cfg.get(key, "") or ""))
+            return
+        norm = normalize_hotkey(raw)
+        le.setText(norm)
+        if str(self.cfg.get(key, "") or "") != norm:
+            self._set(key, norm)
+            self.host.notify("快捷键已更新")
+
+    def _restore_backup(self):
+        """把配置恢复成最近自动备份（.bak1）的内容（v1.14.18）。"""
+        from config import backup_paths, restore_backup
+        baks = backup_paths(self.cfg.path)
+        if not baks:
+            QMessageBox.information(
+                self, "恢复备份", "还没有自动备份（保存过至少一次配置后才会生成）。")
+            return
+        ret = QMessageBox.question(
+            self, "恢复最近备份",
+            "用最近的自动备份（%s）覆盖当前配置？\n"
+            "当前配置会先保留一份 .corrupt 副本，恢复后界面立即刷新。"
+            % os.path.basename(baks[0]))
+        if ret != QMessageBox.Yes:
+            return
+        try:
+            import shutil
+            shutil.copy2(self.cfg.path, self.cfg.path + ".before-restore.bak")
+        except Exception:
+            pass
+        if restore_backup(self.cfg.path, 1):
+            try:
+                self.cfg.load()
+            except Exception:
+                pass
+            self.host.notify("已恢复最近备份的配置，页面已刷新")
+            try:
+                self.sync_from_config()
+            except Exception:
+                pass
+        else:
+            self.host.notify("恢复失败：备份文件读不动", ok=False)
 
     def _import_config(self):
         path, _ = QFileDialog.getOpenFileName(
