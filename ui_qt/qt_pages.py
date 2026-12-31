@@ -891,7 +891,7 @@ class EqPage(Page):
         self.tg_sched = ToggleSwitch(_b(self.cfg.get("sched_enabled", False)))
         self.tg_sched.toggled.connect(self._on_sched_enabled)
         cs.lay.addWidget(SettingRow(
-            "sched", "到点自动切换",
+            "timer", "到点自动切换",
             "界面程序运行时到点生效：开始时刻套用开始预设，结束时刻恢复结束预设；"
             "支持跨午夜（如 23:00 → 07:00）。",
             self.tg_sched))

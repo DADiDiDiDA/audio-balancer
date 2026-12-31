@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.19"`（对应 `update.md` 的 v1.14.19 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.20"`（对应 `update.md` 的 v1.14.20 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
