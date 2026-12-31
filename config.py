@@ -112,6 +112,14 @@ DEFAULTS = {
     "eq_preset": "",
     # 用户自己保存的 EQ 预设（v1.14.15）：{名称: [10 个 dB 值]}；名称不能与内置档位重名
     "eq_custom_presets": {},
+    # 定时情景（v1.14.17）：界面程序运行时到点自动切换 EQ 预设。
+    # 开始时刻套用 sched_start_preset，结束时刻套用 sched_end_preset；支持跨午夜窗口。
+    # 预设名可以为内置档位或「我的预设」，空 = 到点不切换。
+    "sched_enabled": False,
+    "sched_start": "23:00",
+    "sched_start_preset": "",
+    "sched_end": "07:00",
+    "sched_end_preset": "平直",
     # 设备
     "input_device": "",
     "output_device": "",
@@ -357,9 +365,10 @@ def _as_bool(v):
     return False
 
 
-def apply_transfer(cfg, obj):
-    """把导出文件内容合并进 cfg（同名预设以文件为准），返回摘要 dict。
+def _transfer_patch(cfg, obj):
+    """校验导出文件并生成合并 patch + 摘要 + 变更明细（apply / preview 共用）。
 
+    返回 (patch, notes, changes)；changes 为 [(标题, 旧值, 新值)]，旧值为 None 表示新增。
     文件格式不对或没有可合并项时抛 ValueError（中文提示，界面可直接展示）。
     """
     try:
@@ -388,9 +397,24 @@ def apply_transfer(cfg, obj):
 
     patch = {}
     notes = {}
+    changes = []
+
+    def _fmt_gains(vals):
+        try:
+            return " ".join("%+.1f" % float(x) for x in list(vals)[:10])
+        except (TypeError, ValueError):
+            return "（无效）"
+
     if "eq_custom_presets" in data:
         patch["eq_custom_presets"] = all_customs
         notes["presets"] = len(new_customs)
+        for name, spec in new_customs.items():
+            old = cur_customs.get(name)
+            if old is None:
+                changes.append(("自定义预设「%s」" % name, None, _fmt_gains(spec)))
+            elif any(abs(a - b) > 1e-9 for a, b in zip(old, spec, strict=True)):
+                changes.append(("自定义预设「%s」（覆盖）" % name,
+                                _fmt_gains(old), _fmt_gains(spec)))
     if "eq_gains" in data and isinstance(data.get("eq_gains"), (list, tuple)):
         patch["eq_gains"] = _norm_eq_gains(list(data.get("eq_gains")))
         notes["gains"] = True
@@ -403,25 +427,114 @@ def apply_transfer(cfg, obj):
     if "program_effect_map" in data:
         effects = _norm_effect_map(data.get("program_effect_map"), all_customs)
         cur_fx = cfg.get("program_effect_map")
-        merged_fx = dict(cur_fx) if isinstance(cur_fx, dict) else {}
-        merged_fx.update(effects)
-        patch["program_effect_map"] = merged_fx
+        cur_fx = dict(cur_fx) if isinstance(cur_fx, dict) else {}
+        patch["program_effect_map"] = dict(cur_fx)
+        patch["program_effect_map"].update(effects)
         notes["effects"] = len(effects)
+        for prog, pre in effects.items():
+            old = cur_fx.get(prog)
+            if old != pre:
+                changes.append(("程序音效 %s" % prog, old or None, pre))
     if "program_boost_map" in data:
         boosts = _norm_boost_map(data.get("program_boost_map"))
         cur_bm = cfg.get("program_boost_map")
-        merged_bm = dict(cur_bm) if isinstance(cur_bm, dict) else {}
-        merged_bm.update(boosts)
-        patch["program_boost_map"] = merged_bm
+        cur_bm = dict(cur_bm) if isinstance(cur_bm, dict) else {}
+        patch["program_boost_map"] = dict(cur_bm)
+        patch["program_boost_map"].update(boosts)
         notes["boosts"] = len(boosts)
+        for prog, db in boosts.items():
+            old = cur_bm.get(prog)
+            if old != db:
+                changes.append(("程序增强 %s" % prog, old if old is not None else None,
+                                "%+d dB" % db))
+    # 增益 / 开关 / 当前预设：只在真的会变时才列入明细
+    if "eq_gains" in patch:
+        old = cfg.get("eq_gains")
+        old = list(old) if isinstance(old, (list, tuple)) else None
+        new = patch["eq_gains"]
+        if old is None or any(abs(float(a) - float(b)) > 1e-9
+                              for a, b in zip((old + [0.0] * 10)[:10], new, strict=True)):
+            changes.append(("十段增益",
+                            _fmt_gains(old) if old is not None else None,
+                            _fmt_gains(new)))
+    if "eq_enabled" in patch:
+        old = bool(cfg.get("eq_enabled", False))
+        if old != patch["eq_enabled"]:
+            changes.append(("均衡开关", "开" if old else "关",
+                            "开" if patch["eq_enabled"] else "关"))
+    if "eq_preset" in patch:
+        old = str(cfg.get("eq_preset", "") or "").strip()
+        if old != patch["eq_preset"]:
+            changes.append(("当前预设", old or "（空）", patch["eq_preset"]))
     if not patch:
         raise ValueError("文件里没有可合并的配置项")
+    return patch, notes, changes
+
+
+def apply_transfer(cfg, obj):
+    """把导出文件内容合并进 cfg（同名预设以文件为准），返回摘要 dict。
+
+    文件格式不对或没有可合并项时抛 ValueError（中文提示，界面可直接展示）。
+    """
+    patch, notes, _changes = _transfer_patch(cfg, obj)
     cfg.update(patch, force=True)
     try:
         cfg.save_now()
     except Exception:
         pass
     return notes
+
+
+def preview_transfer(cfg, obj):
+    """只看不改：返回（变更明细行列表, 摘要 dict），供导入前确认。
+
+    校验规则与 apply_transfer 完全一致；文件没有可合并项同样抛 ValueError。
+    """
+    _patch, notes, changes = _transfer_patch(cfg, obj)
+    rows = []
+    for title, old, new in changes:
+        if old is None:
+            rows.append("%s：新增（%s）" % (title, new))
+        else:
+            rows.append("%s：%s → %s" % (title, old, new))
+    return rows, notes
+
+
+# ---- 定时情景（v1.14.17）：到点自动切换 EQ 预设 ----
+
+def norm_hhmm(value):
+    """把 "23:00" / "9:05" / "0700" 规整成 "HH:MM"；不合法返回 ""。"""
+    if not isinstance(value, str):
+        return ""
+    s = value.strip().replace("：", ":")
+    m = re.match(r"^(\d{1,2}):(\d{1,2})$", s)
+    if not m:
+        return ""
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if hh > 23 or mm > 59:
+        return ""
+    return "%02d:%02d" % (hh, mm)
+
+
+def sched_phase(now_min, start, end):
+    """判断 now_min（当天第几分钟）处于「定时情景」窗口内还是窗口外。
+
+    窗口为 [start, end)：进入窗口算 'night'（套用开始预设），之外 'day'（恢复）。
+    start / end 无效或 start == end 时返回 None（不做切换），此时界面侧应当跳过。
+    支持跨午夜（如 23:00 → 07:00）。
+    """
+    s, e = norm_hhmm(start), norm_hhmm(end)
+    if not s or not e:
+        return None
+    sm = int(s[:2]) * 60 + int(s[3:])
+    em = int(e[:2]) * 60 + int(e[3:])
+    if sm == em:
+        return None
+    if sm < em:                       # 不跨午夜：[start, end)
+        inside = sm <= now_min < em
+    else:                             # 跨午夜：[start, 24:00) ∪ [00:00, end)
+        inside = now_min >= sm or now_min < em
+    return "night" if inside else "day"
 
 
 # 会话策略的合法取值。老配置的 rdp_takeover=True → 等价 independent。

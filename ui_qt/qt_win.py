@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QHBoxLayout, QLab
                                QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
 
 import ipc
-from presets import APP_TITLE, VERSION
+from config import sched_phase
+from presets import APP_TITLE, VERSION, eq_spec_for
 from .qt_backdrop import BACKDROP
 from .qt_pages import (AboutPage, DevicePage, EqPage, LoudnessPage, MutePage,
                        ProgramPage)
@@ -188,6 +189,14 @@ class MainWindow(QWidget):
         self._cfg_timer.setInterval(400)
         self._cfg_timer.timeout.connect(self._poll_config)
         self._cfg_timer.start()
+
+        # 定时情景（v1.14.17）：每 30 秒判断一次是否进入 / 离开预设窗口。
+        # 启动后的第一次只记录相位、不补切 —— 半夜开机不该突然套用夜间档。
+        self._sched_phase = None
+        self._sched_timer = QTimer(self)
+        self._sched_timer.setInterval(30_000)
+        self._sched_timer.timeout.connect(self._sched_tick)
+        self._sched_timer.start()
 
         self._bg_timer = QTimer(self)
         self._bg_timer.setSingleShot(True)
@@ -599,6 +608,39 @@ class MainWindow(QWidget):
             self.side_status.setToolTip(str(err) if err else "")
         except Exception:
             pass
+
+    def _sched_tick(self) -> None:
+        """定时情景：进入预设窗口套用开始预设，离开时套用结束预设。
+
+        只在相位真正变化的那一刻动作；窗口内用户手动换预设不会被拉回去，
+        下一次相位切换才再接管。时间串非法时不动作（等用户在界面改好）。
+        """
+        cfg = self.cfg
+        if not bool(cfg.get("sched_enabled", False)):
+            self._sched_phase = None
+            return
+        now = time.localtime()
+        ph = sched_phase(now.tm_hour * 60 + now.tm_min,
+                         str(cfg.get("sched_start", "") or ""),
+                         str(cfg.get("sched_end", "") or ""))
+        if ph is None or ph == self._sched_phase:
+            return
+        first = self._sched_phase is None
+        self._sched_phase = ph
+        if first:
+            return                      # 启动只认相位，不补切
+        key = "sched_start_preset" if ph == "night" else "sched_end_preset"
+        name = str(cfg.get(key, "") or "").strip()
+        if not name:
+            return                      # 该时刻没配预设 = 不切换
+        spec = eq_spec_for(name, cfg.get("eq_custom_presets"))
+        if spec is None:
+            spec = [0.0] * 10           # 「平直」或配置里预设已被删 → 全零兜底
+        try:
+            cfg.update({"eq_gains": list(spec), "eq_preset": name}, force=True)
+        except Exception:
+            return
+        self.notify("定时情景：已切换到「%s」" % name)
 
     def _poll_config(self) -> None:
         try:

@@ -16,14 +16,14 @@ import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QPainter, QPainterPath
-from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QMessageBox, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
+                               QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
 
 import autostart
 import ipc
 import procdesc
-from config import DEFAULTS, apply_transfer, export_transfer
+from config import DEFAULTS, apply_transfer, export_transfer, preview_transfer
 from presets import (EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS,
                      RESERVED_EQ_PRESET_NAMES, VERSION, effect_choices)
 from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter, PercentSlider
@@ -873,6 +873,57 @@ class EqPage(Page):
         self.v.addWidget(cm)
         self._rebuild_custom()
 
+        # 定时情景（v1.14.17）：到点自动切换预设（界面程序运行时生效）
+        self.group("定时情景")
+        cs = Card(padding=14)
+        self.tg_sched = ToggleSwitch(_b(self.cfg.get("sched_enabled", False)))
+        self.tg_sched.toggled.connect(self._on_sched_enabled)
+        cs.lay.addWidget(SettingRow(
+            "sched", "到点自动切换",
+            "界面程序运行时到点生效：开始时刻套用开始预设，结束时刻恢复结束预设；"
+            "支持跨午夜（如 23:00 → 07:00）。",
+            self.tg_sched))
+        gs = QGridLayout()
+        gs.setHorizontalSpacing(10)
+        gs.setVerticalSpacing(8)
+        gs.addWidget(_lbl("开始时刻", 11, "text_muted"), 0, 0)
+        self.ed_sched_start = QLineEdit(str(self.cfg.get("sched_start", "") or ""))
+        self.ed_sched_start.setFixedSize(64, 30)
+        self.ed_sched_start.setAlignment(Qt.AlignCenter)
+        self.ed_sched_start.setPlaceholderText("23:00")
+        self.ed_sched_start.editingFinished.connect(
+            lambda: self._on_sched_time("sched_start", self.ed_sched_start))
+        gs.addWidget(self.ed_sched_start, 0, 1)
+        gs.addWidget(_lbl("套用", 11, "text_muted"), 0, 2)
+        self.cb_sched_start = ThemedCombo([], "", width=140)
+        self.cb_sched_start.changed.connect(
+            lambda name: self._set("sched_start_preset", name))
+        gs.addWidget(self.cb_sched_start, 0, 3)
+        gs.addWidget(_lbl("结束时刻", 11, "text_muted"), 1, 0)
+        self.ed_sched_end = QLineEdit(str(self.cfg.get("sched_end", "") or ""))
+        self.ed_sched_end.setFixedSize(64, 30)
+        self.ed_sched_end.setAlignment(Qt.AlignCenter)
+        self.ed_sched_end.setPlaceholderText("07:00")
+        self.ed_sched_end.editingFinished.connect(
+            lambda: self._on_sched_time("sched_end", self.ed_sched_end))
+        gs.addWidget(self.ed_sched_end, 1, 1)
+        gs.addWidget(_lbl("恢复", 11, "text_muted"), 1, 2)
+        self.cb_sched_end = ThemedCombo([], "", width=140)
+        self.cb_sched_end.changed.connect(
+            lambda name: self._set("sched_end_preset", name))
+        gs.addWidget(self.cb_sched_end, 1, 3)
+        gs.setColumnStretch(4, 1)
+        hm2 = QHBoxLayout()
+        hm2.setContentsMargins(12, 2, 2, 4)
+        hm2.addLayout(gs, 0)
+        hm2.addStretch(1)
+        cs.lay.addLayout(hm2)
+        self.lbl_sched = _lbl(
+            "预设想清空成「不切换」即可跳过该时刻；只切换预设，不改「启用频率均衡」开关。",
+            11, "text_muted", wrap=True)
+        cs.lay.addWidget(self.lbl_sched)
+        self.v.addWidget(cs)
+
         self.group("频段增益")
         c2 = Card(padding=16)
         # 左右分栏：左边看响应曲线（也能直接拖点），右边是推子排。
@@ -1000,6 +1051,42 @@ class EqPage(Page):
         self.host.notify("已删除预设「%s」" % cur
                          + ("，并解除 %d 个程序的音效绑定" % unbound if unbound else ""))
 
+    def _on_sched_enabled(self, on: bool):
+        self._set("sched_enabled", bool(on))
+
+    def _sched_choices(self):
+        """定时情景可选预设：不切换 + 全部内置档位 + 我的预设。"""
+        customs = list(self._custom_presets().keys())
+        return ([("", "不切换")]
+                + [(n, n) for n in EQ_BY_NAME if n != "自定义"]
+                + [(n, n) for n in customs])
+
+    def _on_sched_time(self, key: str, le: QLineEdit):
+        from config import norm_hhmm
+        v = norm_hhmm(le.text())
+        if not v:
+            self.host.notify("时间格式应为 HH:MM（如 23:00）", ok=False)
+            le.setText(str(self.cfg.get(key, "") or ""))
+            return
+        if str(self.cfg.get(key, "") or "") != v:
+            self._set(key, v)
+            le.setText(v)
+
+    def _sync_sched(self):
+        self._loading = True
+        try:
+            self.tg_sched.setChecked(_b(self.cfg.get("sched_enabled", False)))
+            self.ed_sched_start.setText(str(self.cfg.get("sched_start", "") or ""))
+            self.ed_sched_end.setText(str(self.cfg.get("sched_end", "") or ""))
+            items = self._sched_choices()
+            for cb, key in ((self.cb_sched_start, "sched_start_preset"),
+                            (self.cb_sched_end, "sched_end_preset")):
+                cur = str(self.cfg.get(key, "") or "")
+                cb.set_items(items)
+                cb.set_value(cur if cur in dict(items) else "")
+        finally:
+            self._loading = False
+
     def _on_band(self, i: int, v: float):
         """曲线拖点与推子共用的入口：写配置 + 同步另一侧控件。"""
         # 夹到 ±12 dB 再落盘：控件自己会夹，但凡是从外面（脚本 / 旧配置 /
@@ -1050,6 +1137,7 @@ class EqPage(Page):
 
     def sync_from_config(self):
         self._sync_gains()
+        self._sync_sched()
 
     def sync(self, st: dict):
         self._refresh_note()
@@ -2311,11 +2399,22 @@ class AboutPage(Page):
         except Exception as e:
             QMessageBox.warning(self, "导入失败", "文件无法读取或不是有效的 JSON：%s" % e)
             return
-        ret = QMessageBox.question(
-            self, "导入配置",
-            "把这份文件合并到当前配置吗？\n\n"
-            "· 自定义预设与程序设置会合并，同名的以文件为准\n"
-            "· 设备、响度、主题等本机设置不受影响")
+        # 先预览差异再确认（v1.14.17）：让用户看到会改哪些项，防止覆盖调好的参数
+        try:
+            rows, _notes = preview_transfer(self.cfg, obj)
+        except ValueError as e:
+            QMessageBox.warning(self, "导入失败", str(e))
+            return
+        except Exception as e:
+            QMessageBox.warning(self, "导入失败", "无法解析这份配置：%s" % e)
+            return
+        shown = rows[:12]
+        body = "导入将进行以下修改：\n\n" + "\n".join("· %s" % r for r in shown)
+        if len(rows) > 12:
+            body += "\n……共 %d 项变更" % len(rows)
+        body += ("\n\n自定义预设与程序设置会合并，同名的以文件为准；"
+                 "设备、响度、主题等本机设置不受影响。")
+        ret = QMessageBox.question(self, "导入配置", body)
         if ret != QMessageBox.Yes:
             return
         try:
