@@ -279,7 +279,6 @@ check("硬上限足够大（不频繁激活时不需要丢弃）", procloop._MAX
       procloop._MAX_KEEP)
 
 print("== 11) 叠加式增强（v1.12.0）：对齐/极性/置信不足不叠加 ==")
-import engine as _eng_mod
 
 
 class _FakePl:

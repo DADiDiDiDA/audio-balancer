@@ -589,7 +589,7 @@ def restore_sessions(saved) -> None:
     if not saved:
         return
     by_pid = {}
-    for key, rec in saved.items():
+    for _key, rec in saved.items():
         try:
             pid, was = int(rec[0]), bool(rec[1])
         except Exception:

@@ -70,12 +70,21 @@ def cleanup_runtime(keep_days: int = _LOG_KEEP_DAYS) -> int:
             except OSError:
                 pass
         try:
-            for f in os.listdir(base):
-                if f.endswith(".lock") and (now - os.path.getmtime(os.path.join(base, f))) > keep_days * 86400:
-                    os.remove(os.path.join(base, f))
-                    removed += 1
+            names = os.listdir(base)
         except OSError:
-            pass
+            continue
+        for f in names:
+            if not f.endswith(".lock"):
+                continue
+            p = os.path.join(base, f)
+            try:
+                # 只清普通文件，且仅当确实超过保留期；逐个捕获异常，
+                # 避免单个文件失败中断其余清理
+                if os.path.isfile(p) and (now - os.path.getmtime(p)) > keep_days * 86400:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
     return removed
 
 
@@ -668,7 +677,7 @@ def control_loop(config, engine, muter, guard, stop, icon=None):
                 # 只是还没写出去；先不推进 mtime，0.4 秒后再看一次。
                 if not config.is_dirty():
                     mtime = new_mtime
-                changed = [k for k, a, b in zip(keys, before, after) if a != b]
+                changed = [k for k, a, b in zip(keys, before, after, strict=True) if a != b]
                 if changed:
                     bits = []
                     for k in changed:

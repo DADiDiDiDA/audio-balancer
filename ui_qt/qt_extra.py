@@ -530,7 +530,7 @@ class EQCurve(QWidget):
     def set_gains(self, gains) -> None:
         g = [max(-EQ_LIMIT, min(EQ_LIMIT, float(v))) for v in list(gains)][:10]
         g += [0.0] * (10 - len(g))
-        if any(abs(a - b) > 1e-6 for a, b in zip(g, self._g)):
+        if any(abs(a - b) > 1e-6 for a, b in zip(g, self._g, strict=True)):
             self._g = g
             self.update()
 
@@ -704,7 +704,7 @@ class EQBank(QWidget):
     def set_gains(self, gains) -> None:
         g = [max(-EQ_LIMIT, min(EQ_LIMIT, float(v))) for v in list(gains)][:10]
         g += [0.0] * (10 - len(g))
-        for f, v in zip(self.faders, g):
+        for f, v in zip(self.faders, g, strict=True):
             f.setValue(v)
         self._g = [f.value() for f in self.faders]
         self._paint_values()

@@ -23,7 +23,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import session
 import ipc
-import config as config_mod
 import engine as engine_mod
 from config import Config, DEFAULTS
 from engine import Engine
@@ -262,7 +261,7 @@ eng7._avoid_in = {"name": "CABLE In 16ch", "id": ""}
 try:
     eng7._pick_input(c7.view())
     _raised = None
-except RecursionError as exc:
+except RecursionError:
     _raised = "RecursionError"
 except Exception as exc:
     _raised = type(exc).__name__

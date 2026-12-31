@@ -14,7 +14,7 @@ import numpy as np
 import engine as E
 import soundcard as sc
 from config import Config
-from wasapi_raw import RawPlayer, describe_mix_format
+from wasapi_raw import RawPlayer
 
 SR = 48000
 fails = []

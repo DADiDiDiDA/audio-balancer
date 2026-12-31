@@ -31,7 +31,7 @@ def check(cond, msg):
 def ref_lufs_from_z(zs, ns, abs_gate=-70.0, rel_gate=-10.0):
     """参考实现：直接按 BS.1770 两级门控算，独立于产品代码。"""
     z_abs = 10 ** ((abs_gate + 0.691) / 10.0)
-    kept = [(z, n) for z, n in zip(zs, ns) if z >= z_abs]
+    kept = [(z, n) for z, n in zip(zs, ns, strict=True) if z >= z_abs]
     if not kept:
         return None
     mean1 = sum(z * n for z, n in kept) / sum(n for _z, n in kept)

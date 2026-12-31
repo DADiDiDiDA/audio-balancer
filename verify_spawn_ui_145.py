@@ -225,7 +225,6 @@ except Exception:
 check("log 目录可写", writable, base)
 
 print("== 8. 托盘图标取帧（v1.14.6 模糊修复） ==")
-import io as _io
 try:
     from main import make_icon_image
     img = make_icon_image()

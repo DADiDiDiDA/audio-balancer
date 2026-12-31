@@ -173,7 +173,6 @@ check("abort 时直接 return（不起核心）",
       "act == \"abort\"" in _src and "act == \"yield\"" in _src)
 
 print("== 7) 实机自检 ==")
-import ctypes
 me = os.getpid()
 check("自身命令行可读（PEB）", bool(handshake._cmdline(me)))
 check("自身会话 ID 与 session 模块一致",

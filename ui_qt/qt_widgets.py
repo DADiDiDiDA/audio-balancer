@@ -1373,24 +1373,24 @@ class SegmentedControl(QFrame):
         self.restyle()
 
     def _pick(self, key: str) -> None:
-        for k, b in zip(self.keys, self.buttons):
+        for k, b in zip(self.keys, self.buttons, strict=True):
             b.setChecked(k == key)
         self.restyle()
         self.changed.emit(key)
 
     def value(self) -> str:
-        for k, b in zip(self.keys, self.buttons):
+        for k, b in zip(self.keys, self.buttons, strict=True):
             if b.isChecked():
                 return k
         return self.keys[0] if self.keys else ""
 
     def set_value(self, key: str) -> None:
-        for k, b in zip(self.keys, self.buttons):
+        for k, b in zip(self.keys, self.buttons, strict=True):
             b.setChecked(k == key)
         self.restyle()
 
     def set_tooltip(self, key: str, text: str) -> None:
-        for k, b in zip(self.keys, self.buttons):
+        for k, b in zip(self.keys, self.buttons, strict=True):
             if k == key:
                 b.setToolTip(text)
 

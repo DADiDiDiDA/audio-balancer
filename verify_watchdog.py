@@ -7,7 +7,6 @@
 """
 import os
 import sys
-import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -49,7 +48,7 @@ def _runner(mm, t0, mode, repeat=60.0):
         g = _Guard()
         lg, lsl, lh = False, 0.0, t0
         now = t0
-        for step in range(40):
+        for _step in range(40):
             now += 5
             # 按 mode 刷新相位（等价控制线程 set_phase 推进）
             if mode == "ok":

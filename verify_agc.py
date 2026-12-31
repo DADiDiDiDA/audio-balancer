@@ -38,7 +38,7 @@ check(abs(_vc(0.2) - 1.0) < 1e-9, "20%（默认正常位置）→ 1.0")
 check(abs(_vc(1.0) - 10.0 ** 0.5) < 1e-6, "100% → +10dB（≈3.162）")
 check(_vc(-5) == 0.0 and abs(_vc(5) - _vc(1.0)) < 1e-9, "越界值被夹到 [0,1]")
 _mono = all(_vc(a) <= _vc(b) + 1e-12
-            for a, b in zip(np.linspace(0, 1, 201)[:-1], np.linspace(0, 1, 201)[1:]))
+            for a, b in zip(np.linspace(0, 1, 201)[:-1], np.linspace(0, 1, 201)[1:], strict=True))
 check(_mono, "曲线单调不减")
 check(np.isfinite(_vc(float("nan"))) and np.isfinite(_vc(float("inf"))),
       "NaN/inf 返回有限增益（否则整条链路输出会变静音）")
