@@ -512,6 +512,12 @@ class MainWindow(QWidget):
         self.page_title.setText(NAV_TITLE.get(key, ""))
         if key == "device":
             self.page_device.sync(self.status)
+        elif key == "program":
+            # 进入「程序增强」页时刷新音效下拉（可能刚在频率均衡页增删了自定义预设）
+            try:
+                self.page_program.sync_from_config()
+            except Exception:
+                pass
 
     # ---------------------------------------------------------------- 状态
     def _poll(self) -> None:

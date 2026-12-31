@@ -77,7 +77,7 @@ def _resolve_name(name, local=False):
     """按需把 Global\\ 对象解析成会话级（Local\\）。
 
     local=False（默认，整机一把）：原样返回；
-    local=True（independent 模式）：凡是已知的全局对象名一律换成 Local\，
+    local=True（independent 模式）：凡是已知的全局对象名一律换成 Local\\，
     这样本机与远程桌面各自独立，互不干扰。未知名字（其它模块自定义的事件）
     也按同样规则换，保证「同一份名字在两种模式下语义一致」。
     """

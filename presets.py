@@ -10,7 +10,7 @@ Tk 界面（gui.py）与 Qt 界面（ui_qt/）都从这里取。放在独立模�
 """
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.14.15"
+VERSION = "1.14.16"
 
 # 音量均衡预设：一次把「目标 + 范围 + 上限 + 跟随快慢」整套设好。
 # 顺序即界面顺序；None = 自定义（不写入任何值，只记录「当前是手动模式」）。
@@ -71,6 +71,49 @@ EQ_PRESET_MAP = {n: s for n, s, _d in EQ_PRESETS if s is not None}
 
 # 保留名：内置档位与「自定义」不能被用户保存的自定义预设占用，避免同名歧义。
 RESERVED_EQ_PRESET_NAMES = frozenset({"自定义", "custom", *EQ_PRESET_MAP.keys()})
+
+# 可绑定给「程序音效」的内置预设（不把「平直」「自定义」当音效，选「无」即可）。
+# 枪战音效排最前（默认示例），其余按名称排。
+BUILTIN_EFFECT_CHOICES = tuple(
+    n for n, _spec, _d in sorted(
+        (p for p in EQ_PRESETS if p[1] is not None and p[0] != "平直"),
+        key=lambda p: (p[0] != "枪战音效", p[0])))
+
+
+def effect_choices(custom_names=()):
+    """程序音效可选列表：内置音效档 + 用户「我的预设」中的名称（去重保序）。"""
+    out = list(BUILTIN_EFFECT_CHOICES)
+    try:
+        names = list(custom_names or ())
+    except TypeError:
+        names = []
+    for n in names:
+        s = str(n or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return tuple(out)
+
+
+def eq_spec_for(name, custom_presets=None):
+    """按名字取 10 段增益：内置预设优先，其次 eq_custom_presets 中的自定义预设。
+
+    返回 10 个 float 的列表；名字不存在或数据不合法时返回 None。
+    """
+    if not isinstance(name, str) or not name:
+        return None
+    spec = EQ_PRESET_MAP.get(name)
+    if spec is not None:
+        return [float(x) for x in spec]
+    if isinstance(custom_presets, dict):
+        g = custom_presets.get(name)
+        if isinstance(g, (list, tuple)) and len(g) == 10:
+            try:
+                vals = [float(x) for x in g]
+            except (TypeError, ValueError):
+                return None
+            if all(v == v and abs(v) != float("inf") for v in vals):
+                return [max(-12.0, min(12.0, v)) for v in vals]
+    return None
 
 # 推子下方的频段标签（与 dsp.EQ_BANDS 一一对应）
 EQ_BAND_LABELS = ("31.5", "63", "125", "250", "500",

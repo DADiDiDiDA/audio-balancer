@@ -309,22 +309,119 @@ def _norm_boost_map(value):
     return out
 
 
-def _norm_effect_map(value):
-    """program_effect_map 归一化：值必须是 EQ 预设表里真实存在（非「自定义」）的名字。"""
+def _norm_effect_map(value, custom_presets=None):
+    """program_effect_map 归一化：值必须是内置 EQ 预设或「我的预设」里真实存在的名字。
+
+    custom_presets 为已归一化的 eq_custom_presets（v1.14.16 起程序音效可绑定自定义预设）。
+    """
     try:
-        from presets import EQ_PRESETS
-        valid = {n for n, spec, _d in EQ_PRESETS if spec is not None}
+        from presets import eq_spec_for
     except Exception:
-        valid = set()
+        eq_spec_for = None
     out = {}
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or eq_spec_for is None:
         return out
     for k, v in value.items():
         name = str(k or "").strip().lower()
         v = v.strip() if isinstance(v, str) else ""
-        if name and v in valid:
+        if name and v and eq_spec_for(v, custom_presets) is not None:
             out[name] = v
     return out
+
+
+# ---- 配置导出 / 导入（v1.14.16）：带走「我的预设」与程序增强相关项 ----
+# 只含可迁移的音色/程序设置；设备、响度、主题等本机设置不随之搬走。
+CONFIG_TRANSFER_KEYS = ("eq_enabled", "eq_gains", "eq_preset",
+                        "eq_custom_presets", "program_effect_map", "program_boost_map")
+
+
+def export_transfer(cfg):
+    """导出可迁移配置：{app, schema, version, exported_at, data:{...}}。"""
+    try:
+        from presets import APP_TITLE, VERSION
+    except Exception:
+        APP_TITLE, VERSION = "音频均衡器", ""
+    data = {k: copy.deepcopy(cfg.get(k, DEFAULTS.get(k)))
+            for k in CONFIG_TRANSFER_KEYS}
+    return {"app": APP_TITLE, "schema": 1, "version": VERSION,
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"), "data": data}
+
+
+def _as_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def apply_transfer(cfg, obj):
+    """把导出文件内容合并进 cfg（同名预设以文件为准），返回摘要 dict。
+
+    文件格式不对或没有可合并项时抛 ValueError（中文提示，界面可直接展示）。
+    """
+    try:
+        from presets import APP_TITLE, EQ_PRESET_MAP
+    except Exception:
+        APP_TITLE, EQ_PRESET_MAP = "音频均衡器", {}
+    if not isinstance(obj, dict):
+        raise ValueError("文件内容不是有效的配置对象")
+    app = obj.get("app")
+    if isinstance(app, str) and app.strip() and app.strip() != APP_TITLE:
+        raise ValueError("这不是「%s」导出的配置文件（文件标识：%s）"
+                         % (APP_TITLE, app.strip()[:20]))
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else None
+    if data is None:
+        if any(k in obj for k in CONFIG_TRANSFER_KEYS):
+            data = obj
+        else:
+            raise ValueError("文件里没有可导入的配置内容（缺少 data 字段）")
+
+    cur_customs = cfg.get("eq_custom_presets")
+    cur_customs = dict(cur_customs) if isinstance(cur_customs, dict) else {}
+    new_customs = (_norm_custom_presets(data.get("eq_custom_presets"))
+                   if "eq_custom_presets" in data else {})
+    all_customs = dict(cur_customs)
+    all_customs.update(new_customs)
+
+    patch = {}
+    notes = {}
+    if "eq_custom_presets" in data:
+        patch["eq_custom_presets"] = all_customs
+        notes["presets"] = len(new_customs)
+    if "eq_gains" in data and isinstance(data.get("eq_gains"), (list, tuple)):
+        patch["eq_gains"] = _norm_eq_gains(list(data.get("eq_gains")))
+        notes["gains"] = True
+    if "eq_enabled" in data:
+        patch["eq_enabled"] = _as_bool(data.get("eq_enabled"))
+    if "eq_preset" in data and isinstance(data.get("eq_preset"), str):
+        p = data.get("eq_preset").strip()
+        if p == "custom" or p in EQ_PRESET_MAP or p in all_customs:
+            patch["eq_preset"] = p
+    if "program_effect_map" in data:
+        effects = _norm_effect_map(data.get("program_effect_map"), all_customs)
+        cur_fx = cfg.get("program_effect_map")
+        merged_fx = dict(cur_fx) if isinstance(cur_fx, dict) else {}
+        merged_fx.update(effects)
+        patch["program_effect_map"] = merged_fx
+        notes["effects"] = len(effects)
+    if "program_boost_map" in data:
+        boosts = _norm_boost_map(data.get("program_boost_map"))
+        cur_bm = cfg.get("program_boost_map")
+        merged_bm = dict(cur_bm) if isinstance(cur_bm, dict) else {}
+        merged_bm.update(boosts)
+        patch["program_boost_map"] = merged_bm
+        notes["boosts"] = len(boosts)
+    if not patch:
+        raise ValueError("文件里没有可合并的配置项")
+    cfg.update(patch, force=True)
+    try:
+        cfg.save_now()
+    except Exception:
+        pass
+    return notes
 
 
 # 会话策略的合法取值。老配置的 rdp_takeover=True → 等价 independent。
@@ -604,6 +701,18 @@ class Config:
                         self._data["session_policy"] = "independent"
                         self._dirty_keys.add("session_policy")
                         self._forced.add("session_policy")
+                    # 程序音效校验需要知道当前配置里有哪些自定义 EQ 预设（v1.14.16）。
+                    # 先按「本进程有没有改过该键」算好，避免受 JSON 键顺序影响。
+                    try:
+                        if "eq_custom_presets" in self._dirty_keys:
+                            _cp_src = self._data.get("eq_custom_presets")
+                        else:
+                            _cp_src = _coerce(DEFAULTS["eq_custom_presets"],
+                                              data.get("eq_custom_presets"))
+                        _cp_for_fx = (_norm_custom_presets(_cp_src)
+                                      if _cp_src is not None else {})
+                    except Exception:
+                        _cp_for_fx = {}
                     for k, v in data.items():
                         if k not in DEFAULTS:
                             continue
@@ -671,7 +780,7 @@ class Config:
                                 self._forced.add(k)
                         elif k == "program_effect_map":
                             raw = v
-                            v = _norm_effect_map(v)
+                            v = _norm_effect_map(v, _cp_for_fx)
                             if v != raw:
                                 self._dirty_keys.add(k)
                                 self._forced.add(k)

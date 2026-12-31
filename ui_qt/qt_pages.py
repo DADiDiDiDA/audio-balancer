@@ -10,20 +10,22 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QPainter, QPainterPath
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QScrollArea, QSizePolicy,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QMessageBox, QPushButton, QScrollArea,
+                               QSizePolicy, QVBoxLayout, QWidget)
 
 import autostart
 import ipc
 import procdesc
-from config import DEFAULTS
+from config import DEFAULTS, apply_transfer, export_transfer
 from presets import (EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS,
-                     RESERVED_EQ_PRESET_NAMES, VERSION)
+                     RESERVED_EQ_PRESET_NAMES, VERSION, effect_choices)
 from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter, PercentSlider
 from .qt_theme import THEME, rgba, tint
 from .qt_widgets import (Badge, Card, ElideLabel, SegmentedControl, SettingGroup,
@@ -34,11 +36,8 @@ LOUD_BY_NAME = {n: spec for n, spec, _d in LOUD_PRESETS}
 LOUD_DESC = {n: d for n, _s, d in LOUD_PRESETS}
 EQ_BY_NAME = {n: spec for n, spec, _d in EQ_PRESETS}
 EQ_DESC = {n: d for n, _s, d in EQ_PRESETS}
-# 可绑定给「程序音效」的预设（不把「平直」「自定义」当音效，选「无」即可）。
-# 从预设表派生：以后新增音效预设会自动出现在下拉里，不必回来改这里。
-EFFECT_CHOICES = tuple(n for n, spec, _d in sorted(
-    (p for p in EQ_PRESETS if p[1] is not None and p[0] != "平直"),
-    key=lambda p: (p[0] != "枪战音效",)))
+# 可绑定给「程序音效」的内置预设（从预设表派生；自定义预设由 ProgramPage 动态追加）。
+EFFECT_CHOICES = effect_choices()
 # 进程名小写 → 原样大小写（VALORANT-Win64-Shipping.exe 这种显示用）
 _ORIG_CASE = {str(g).lower(): str(g)
               for g in (DEFAULTS.get("mute_games") or []) if isinstance(g, str)}
@@ -988,9 +987,18 @@ class EqPage(Page):
         patch = {"eq_custom_presets": customs}
         if str(self.cfg.get("eq_preset", "") or "") == cur:
             patch["eq_preset"] = "custom"
+        # 绑定了这个预设的程序音效一并解除，避免指向已不存在的预设（v1.14.16）
+        fm = self.cfg.get("program_effect_map")
+        unbound = 0
+        if isinstance(fm, dict) and any(v == cur for v in fm.values()):
+            kept = {k: v for k, v in fm.items() if v != cur}
+            unbound = len(fm) - len(kept)
+            patch["program_effect_map"] = kept
         self._update(patch, force=True)
         self._rebuild_custom()
         self._sync_gains()
+        self.host.notify("已删除预设「%s」" % cur
+                         + ("，并解除 %d 个程序的音效绑定" % unbound if unbound else ""))
 
     def _on_band(self, i: int, v: float):
         """曲线拖点与推子共用的入口：写配置 + 同步另一侧控件。"""
@@ -1515,6 +1523,14 @@ class ProgramPage(Page):
         m = self.cfg.get("program_effect_map")
         return dict(m) if isinstance(m, dict) else {}
 
+    def _custom_preset_names(self) -> list:
+        raw = self.cfg.get("eq_custom_presets")
+        return list(raw.keys()) if isinstance(raw, dict) else []
+
+    def _effect_choices(self) -> tuple:
+        """程序音效下拉：内置音效档 + 「我的预设」里的自定义预设（v1.14.16）。"""
+        return effect_choices(self._custom_preset_names())
+
     def _names(self) -> list:
         keys = set()
         keys.update(str(k).lower() for k in self._boost_map())
@@ -1631,7 +1647,7 @@ class ProgramPage(Page):
         self.st_boost.fChanged.connect(self._on_boost)
         ph.addWidget(self.st_boost, 0)
         ph.addWidget(_lbl("音效", 11, "text_muted"), 0)
-        items = [("", "无")] + [(n, n) for n in EFFECT_CHOICES]
+        items = [("", "无")] + [(n, n) for n in self._effect_choices()]
         self.cb_fx = ThemedCombo(items, "", width=126)
         self.cb_fx.changed.connect(self._on_fx)
         ph.addWidget(self.cb_fx, 0)
@@ -1706,7 +1722,7 @@ class ProgramPage(Page):
                 pct = 100
             self.st_boost.setFValue(max(100, min(150, pct)))
             fx = str(self._effect_map().get(key, "") or "")
-            self.cb_fx.set_value(fx if fx in EFFECT_CHOICES else "")
+            self.cb_fx.set_value(fx if fx in self._effect_choices() else "")
         finally:
             self._loading = False
 
@@ -1792,6 +1808,8 @@ class ProgramPage(Page):
             pass
         finally:
             self._loading = False
+        # 自定义预设可能刚在「频率均衡」页增删，重建音效下拉后再刷新名单选中态
+        self.cb_fx.set_items([("", "无")] + [(n, n) for n in self._effect_choices()])
         self._rebuild_list()
 
     def sync(self, st: dict):
@@ -2207,8 +2225,23 @@ class AboutPage(Page):
         b_open.setFixedHeight(32)
         b_open.clicked.connect(self._open_folder)
         bh.addWidget(b_open, 0)
+        b_export = QPushButton("导出配置…")
+        b_export.setObjectName("ghost")
+        b_export.setFixedHeight(32)
+        b_export.clicked.connect(self._export_config)
+        bh.addWidget(b_export, 0)
+        b_import = QPushButton("导入配置…")
+        b_import.setObjectName("ghost")
+        b_import.setFixedHeight(32)
+        b_import.clicked.connect(self._import_config)
+        bh.addWidget(b_import, 0)
         bh.addStretch(1)
         self.v.addWidget(btns)
+        self.v.addWidget(_lbl(
+            "「导出配置…」会把「我的预设」、均衡设置与程序音效/程序增强存成一个文件；"
+            "「导入配置…」把文件合并进当前配置（同名预设以文件为准），"
+            "设备、响度、主题等本机设置不受影响。",
+            11, "text_muted", wrap=True))
 
         self.v.addWidget(_lbl(
             "提示：处理链路有约 30–50 ms 延迟，看电影、听歌、玩游戏都无感；"
@@ -2248,6 +2281,66 @@ class AboutPage(Page):
             os.startfile(os.path.dirname(self.cfg.path))
         except Exception:
             self.host.notify("打不开文件夹", ok=False)
+
+    def _export_config(self):
+        default_name = "音频均衡器配置-%s.json" % time.strftime("%Y%m%d")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出配置", default_name, "配置文件 (*.json)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            obj = export_transfer(self.cfg)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", "没能写入配置文件：%s" % e)
+            return
+        n = len((obj.get("data") or {}).get("eq_custom_presets") or {})
+        self.host.notify("已导出配置（含 %d 个自定义预设）" % n)
+
+    def _import_config(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入配置", "", "配置文件 (*.json);;所有文件 (*.*)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                obj = json.load(f)
+        except Exception as e:
+            QMessageBox.warning(self, "导入失败", "文件无法读取或不是有效的 JSON：%s" % e)
+            return
+        ret = QMessageBox.question(
+            self, "导入配置",
+            "把这份文件合并到当前配置吗？\n\n"
+            "· 自定义预设与程序设置会合并，同名的以文件为准\n"
+            "· 设备、响度、主题等本机设置不受影响")
+        if ret != QMessageBox.Yes:
+            return
+        try:
+            notes = apply_transfer(self.cfg, obj)
+        except ValueError as e:
+            QMessageBox.warning(self, "导入失败", str(e))
+            return
+        except Exception as e:
+            QMessageBox.warning(self, "导入失败", "导入时出错：%s" % e)
+            return
+        for p in getattr(self.host, "pages", []) or []:
+            try:
+                p.sync_from_config()
+            except Exception:
+                pass
+        parts = []
+        if "presets" in notes:
+            parts.append("自定义预设 %d 个" % notes["presets"])
+        if "effects" in notes:
+            parts.append("程序音效 %d 条" % notes["effects"])
+        if "boosts" in notes:
+            parts.append("程序增强 %d 条" % notes["boosts"])
+        if notes.get("gains"):
+            parts.append("均衡增益")
+        self.host.notify("已导入：" + ("、".join(parts) if parts else "配置"))
 
     def sync_from_config(self):
         self._loading = True

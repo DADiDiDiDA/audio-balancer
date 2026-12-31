@@ -37,7 +37,7 @@ import procloop
 from dsp import (ClickGuard, DcBlocker, GraphicEQ, TruePeakLimiter,
                  downmix_to_stereo)
 from loudness import KWeighting, SlidingLUFS
-from presets import EQ_PRESET_MAP
+from presets import eq_spec_for
 from wasapi_raw import RawPlayer
 
 SR = 48000
@@ -690,7 +690,9 @@ class Engine:
             except Exception:
                 fg = ""
             name = fx.get(fg) if fg else None
-            spec = EQ_PRESET_MAP.get(name) if isinstance(name, str) else None
+            # 内置音效预设优先，其次「我的预设」里的自定义预设（v1.14.16）
+            spec = (eq_spec_for(name, cfg.get("eq_custom_presets"))
+                    if isinstance(name, str) else None)
             if spec is not None:
                 return spec, True
         return cfg.get("eq_gains"), cfg.get("eq_enabled", False)
