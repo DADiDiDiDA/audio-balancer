@@ -110,6 +110,8 @@ DEFAULTS = {
     "eq_gains": [0.0] * 10,
     # 当前选中的 EQ 预设：名字 / "custom" / ""（空 = 按数值反推，兼容旧配置）
     "eq_preset": "",
+    # 用户自己保存的 EQ 预设（v1.14.15）：{名称: [10 个 dB 值]}；名称不能与内置档位重名
+    "eq_custom_presets": {},
     # 设备
     "input_device": "",
     "output_device": "",
@@ -258,6 +260,28 @@ def _norm_eq_gains(value):
         if x != x or x in (float("inf"), float("-inf")):
             continue
         out[i] = max(-EQ_GAIN_LIMIT, min(EQ_GAIN_LIMIT, x))
+    return out
+
+
+def _norm_custom_presets(value):
+    """eq_custom_presets 归一化：{非空名称: 正好 10 个 -12..+12 的有限数}。
+
+    丢弃与内置档位/「自定义」重名的条目（名称最多 12 字，避免界面分段按钮过宽）。
+    """
+    try:
+        from presets import RESERVED_EQ_PRESET_NAMES
+    except Exception:
+        RESERVED_EQ_PRESET_NAMES = {"自定义", "custom"}
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for k, v in value.items():
+        name = str(k or "").strip()
+        if not name or len(name) > 12 or name in RESERVED_EQ_PRESET_NAMES:
+            continue
+        if not isinstance(v, (list, tuple)):
+            continue
+        out[name] = _norm_eq_gains(list(v))
     return out
 
 
@@ -624,6 +648,12 @@ class Config:
                             raw = v
                             v = _norm_eq_gains(v)
                             if v != raw:      # 规整掉 NaN/越界后与原值不同 → 落盘修正
+                                self._dirty_keys.add(k)
+                                self._forced.add(k)
+                        elif k == "eq_custom_presets":
+                            raw = v
+                            v = _norm_custom_presets(v)
+                            if v != raw:      # 丢弃坏条目 / 重名条目后落盘修正
                                 self._dirty_keys.add(k)
                                 self._forced.add(k)
                         elif k == "output_volume":

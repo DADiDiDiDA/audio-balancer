@@ -14,14 +14,16 @@ import os
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QPainter, QPainterPath
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+                               QVBoxLayout, QWidget)
 
 import autostart
 import ipc
 import procdesc
 from config import DEFAULTS
-from presets import EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS, VERSION
+from presets import (EQ_BAND_LABELS, EQ_PRESETS, LOUD_PRESETS, PRESET_KEYS,
+                     RESERVED_EQ_PRESET_NAMES, VERSION)
 from .qt_extra import EQBank, EQCurve, FloatStepper, LevelMeter, PercentSlider
 from .qt_theme import THEME, rgba, tint
 from .qt_widgets import (Badge, Card, ElideLabel, SegmentedControl, SettingGroup,
@@ -758,16 +760,39 @@ class EqPage(Page):
                 out[i] = max(-EQ_LIMIT, min(EQ_LIMIT, _f(raw[i])))
         return out
 
+    def _custom_presets(self) -> dict:
+        """用户保存的 EQ 预设（名称 → 10 段增益）；配置被写坏时按空表处理。"""
+        raw = self.cfg.get("eq_custom_presets", {})
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        for k, v in raw.items():
+            name = str(k or "").strip()
+            if name and isinstance(v, (list, tuple)) and len(v) >= 10:
+                out[name] = [max(-EQ_LIMIT, min(EQ_LIMIT, _f(v[i]))) for i in range(10)]
+        return out
+
+    def _desc_for(self, name: str) -> str:
+        if name in self._custom_presets():
+            return "我的预设「%s」：应用后十段增益回到保存时的设定。" % name
+        return EQ_DESC.get(name, EQ_DESC["自定义"])
+
     def _preset_name(self) -> str:
         sel = str(self.cfg.get("eq_preset", "") or "")
         if sel == "custom":
             return "自定义"
         if sel in EQ_BY_NAME:
             return sel
+        customs = self._custom_presets()
+        if sel in customs:
+            return sel
         gains = self._gains()
         for name, spec, _d in EQ_PRESETS:
             if spec is None:
                 continue
+            if all(abs(spec[i] - gains[i]) < 0.05 for i in range(10)):
+                return name
+        for name, spec in customs.items():
             if all(abs(spec[i] - gains[i]) < 0.05 for i in range(10)):
                 return name
         return "自定义"
@@ -782,12 +807,16 @@ class EqPage(Page):
                 self.cfg.set("eq_preset", "custom")
             return
         spec = EQ_BY_NAME.get(cur)
+        if spec is None:
+            spec = self._custom_presets().get(cur)
         if spec is not None and any(abs(spec[i] - gains[i]) > 0.001 for i in range(10)):
             self.cfg.set("eq_preset", "custom")
             self._guard = True
-            self.seg.set_value("自定义")
+            self.seg.set_value("")
+            self.seg_custom.set_value("")
             self.desc.setText(EQ_DESC["自定义"])
             self._guard = False
+            self.btn_eq_del.setEnabled(False)
 
     def _build(self):
         self._guard = False
@@ -812,6 +841,38 @@ class EqPage(Page):
         self.desc = _lbl(EQ_DESC["平直"], 11, "text_muted", wrap=True)
         c.lay.addWidget(self.desc)
         self.v.addWidget(c)
+
+        # 我的预设：保存当前十段增益为命名预设，可一键切回 / 删除（v1.14.15）
+        self.group("我的预设")
+        cm = Card(padding=14)
+        hm = QHBoxLayout()
+        hm.setContentsMargins(0, 0, 0, 0)
+        hm.setSpacing(8)
+        self.seg_custom = SegmentedControl([], "")
+        self.seg_custom.changed.connect(self._on_custom_preset)
+        hm.addWidget(self.seg_custom, 0)
+        self.lbl_custom_empty = _lbl(
+            "调好十根推子后点「保存当前…」，以后可一键切回这套曲线。", 11,
+            "text_muted", wrap=True)
+        hm.addWidget(self.lbl_custom_empty, 1)
+        self.btn_eq_save = QPushButton("保存当前…")
+        self.btn_eq_save.setObjectName("soft")
+        self.btn_eq_save.setFixedHeight(30)
+        self.btn_eq_save.setCursor(Qt.PointingHandCursor)
+        self.btn_eq_save.setToolTip("把当前十段增益保存成一个命名预设")
+        self.btn_eq_save.clicked.connect(self._save_custom_preset)
+        hm.addWidget(self.btn_eq_save, 0)
+        self.btn_eq_del = QPushButton("删除")
+        self.btn_eq_del.setObjectName("soft")
+        self.btn_eq_del.setFixedHeight(30)
+        self.btn_eq_del.setCursor(Qt.PointingHandCursor)
+        self.btn_eq_del.setEnabled(False)
+        self.btn_eq_del.setToolTip("删除当前选中的自定义预设（不改动当前增益）")
+        self.btn_eq_del.clicked.connect(self._delete_custom_preset)
+        hm.addWidget(self.btn_eq_del, 0)
+        cm.lay.addLayout(hm)
+        self.v.addWidget(cm)
+        self._rebuild_custom()
 
         self.group("频段增益")
         c2 = Card(padding=16)
@@ -842,18 +903,93 @@ class EqPage(Page):
         self._set("eq_enabled", bool(on))
         self._refresh_note()
 
+    def _rebuild_custom(self, select: str = ""):
+        """按配置重建「我的预设」分段按钮（名称未变时只更新选中态，不重建控件）。"""
+        customs = self._custom_presets()
+        names = list(customs.keys())
+        if not select or select not in customs:
+            select = ""
+        if names != list(self.seg_custom.keys):
+            self.seg_custom.set_items([(n, n) for n in names], select)
+        else:
+            self.seg_custom.set_value(select)
+        self.seg_custom.setVisible(bool(names))
+        self.lbl_custom_empty.setVisible(not names)
+        self.btn_eq_del.setEnabled(bool(select))
+
     def _on_preset(self, name: str):
         if self._guard:
             return
         if name == "自定义":
             self.cfg.set("eq_preset", "custom")
             self.desc.setText(EQ_DESC["自定义"])
+            self.seg_custom.set_value("")
+            self.btn_eq_del.setEnabled(False)
             return
         spec = EQ_BY_NAME.get(name)
         if spec is None:
             return
         self.cfg.update({"eq_gains": list(spec), "eq_preset": name}, force=True)
         self.desc.setText(EQ_DESC.get(name, ""))
+        self.seg_custom.set_value("")
+        self.btn_eq_del.setEnabled(False)
+        self._sync_gains()
+
+    def _on_custom_preset(self, name: str):
+        if self._guard:
+            return
+        spec = self._custom_presets().get(name)
+        if spec is None:
+            return
+        self.cfg.update({"eq_gains": list(spec), "eq_preset": name}, force=True)
+        self.seg.set_value("")
+        self.desc.setText(self._desc_for(name))
+        self._sync_gains()
+
+    def _save_custom_preset(self):
+        name, ok = QInputDialog.getText(
+            self, "保存为预设", "给这套均衡曲线起个名字（最多 12 个字）：")
+        if not ok:
+            return
+        name = (name or "").strip()
+        if not name:
+            return
+        if name in RESERVED_EQ_PRESET_NAMES:
+            QMessageBox.information(
+                self, "名称不可用", "「%s」是内置预设名，请换一个名字。" % name)
+            return
+        if len(name) > 12:
+            QMessageBox.information(self, "名称太长", "预设名称最多 12 个字。")
+            return
+        customs = dict(self._custom_presets())
+        if name in customs:
+            ret = QMessageBox.question(
+                self, "覆盖预设", "已经有叫「%s」的预设，用当前均衡设置覆盖它吗？" % name)
+            if ret != QMessageBox.Yes:
+                return
+        customs[name] = [float(x) for x in self._gains()]
+        self._update({"eq_custom_presets": customs, "eq_preset": name}, force=True)
+        self.seg.set_value("")
+        self._rebuild_custom(select=name)
+        self.desc.setText(self._desc_for(name))
+
+    def _delete_custom_preset(self):
+        cur = self._preset_name()
+        customs = dict(self._custom_presets())
+        if cur not in customs:
+            QMessageBox.information(self, "删除预设", "请先选中一个自定义预设。")
+            return
+        ret = QMessageBox.question(
+            self, "删除预设",
+            "删除自定义预设「%s」？当前十段增益不会改变。" % cur)
+        if ret != QMessageBox.Yes:
+            return
+        customs.pop(cur, None)
+        patch = {"eq_custom_presets": customs}
+        if str(self.cfg.get("eq_preset", "") or "") == cur:
+            patch["eq_preset"] = "custom"
+        self._update(patch, force=True)
+        self._rebuild_custom()
         self._sync_gains()
 
     def _on_band(self, i: int, v: float):
@@ -878,12 +1014,17 @@ class EqPage(Page):
 
     def _sync_gains(self):
         gains = self._gains()
+        cur = self._preset_name()
+        customs = self._custom_presets()
+        self._rebuild_custom(select=cur if cur in customs else "")
         self._loading = True
         try:
             self.bank.set_gains(gains)
-            self.seg.set_value(self._preset_name())
-            self.desc.setText(EQ_DESC.get(self._preset_name(), ""))
+            self.seg.set_value(cur if cur in EQ_BY_NAME else "")
+            self.seg_custom.set_value(cur if cur in customs else "")
+            self.desc.setText(self._desc_for(cur))
             self.tg.setChecked(_b(self.cfg.get("eq_enabled", False)))
+            self.btn_eq_del.setEnabled(cur in customs)
         finally:
             self._loading = False
         self.curve.set_gains(gains)

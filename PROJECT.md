@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 `README.md`；逐版本变更见 `update.md`；源码仓库 [DADiDiDiDA/audio-balancer](https://github.com/DADiDiDiDA/audio-balancer)。
-> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.14"`（对应 `update.md` 的 v1.14.14 条目）。
+> 本文代码事实核对基线：`presets.py:13` 的 `VERSION = "1.14.15"`（对应 `update.md` 的 v1.14.15 条目）。
 >
 > **阅读方式**：正文 §1–§9 是当前架构与硬约束（权威）；文末「附录」保留 v1.4–v1.10.21 的
 > 原始设计文档与逐版本补记，章节编号沿用原版。附录与正文冲突时**以正文与当前代码为准**，
@@ -75,7 +75,7 @@
 | `config.py` | `DEFAULTS`、归一化、跨进程文件锁、按键合并、损坏隔离、`config_dir()` 探测、会话隔离文件名 | `DEFAULTS` `:39`、`config_dir()` `:336`、`scoped_artifact_path()` `:430`、`_file_lock()` `:440`、`Config.load()` `:536`、`Config.save()` `:670` |
 | `autostart.py` | 开机自启注册表读写与便携路径自愈 `repair()` | `repair()`、`is_enabled()` |
 | `procdesc.py` | 进程名 → exe 文件说明（退回 ProductName / 目录名），内存缓存 + 磁盘缓存 | `describe()` |
-| `presets.py` | 两套界面共享纯数据：`VERSION`、`LOUD_PRESETS`、`EQ_PRESETS`、`EQ_PRESET_MAP`、`EQ_BAND_LABELS` | `:13` 起 |
+| `presets.py` | 两套界面共享纯数据：`VERSION`、`LOUD_PRESETS`、`EQ_PRESETS`、`EQ_PRESET_MAP`、`RESERVED_EQ_PRESET_NAMES`（v1.14.15）、`EQ_BAND_LABELS` | `:13` 起 |
 | `demo_audio.py` | 内置示范音频（v1.14.9）：numpy 合成约 9.6 秒 C 大调柔和琶音旋律（钢琴风 + 弦乐感 pad），48 kHz/16-bit/立体声、峰值约 -9.9 dBFS；缓存 `config_dir()/demo_audio_v1.wav`（写不进回落临时目录）；`ensure_demo_wav()` 只生成文件，播放由 UI 的 winsound 负责 | `build_demo_samples()` `:88`、`ensure_demo_wav()` `:174`、`default_demo_wav_path()` `:162`、`duration_ms()` `:84` |
 | `ui_main.py` | UI 进程入口，状态代理、命令队列、配置 mtime 轮询，默认拉 Qt、`TK_UI=1` 回退 Tk | `run_ui()` `:225`、`_watch_status()` `:108` |
 | `ui_qt/` | 默认 Qt 界面：`qt_win`（主窗口/六页导航）、`qt_pages`（六页）、`qt_widgets`/`qt_extra`（控件/EQ 曲线/推子）、`qt_theme`（三套皮肤×明暗）、`qt_backdrop`（壁纸模糊） | `qt_win.py:33 NAV`、`_poll()` `:517`、`_poll_config()` `:591`、`_update_logo()` `:368` |
@@ -143,7 +143,7 @@
 | 扩展点 | 固定接点 |
 | --- | --- |
 | 新增响度预设 | `presets.py:LOUD_PRESETS` 加 `(名称, 参数字典, 说明)`；`PRESET_KEYS` 决定手动微调何时跳到「自定义」。两套界面共享，不要改 UI 内表 |
-| 新增 EQ 预设 / 程序音效选项 | `presets.py:EQ_PRESETS` 加 `(名称, 10 段 dB 表, 说明)`；`EQ_PRESET_MAP` 与 `EFFECT_CHOICES` 自动派生；`config._norm_effect_map()` 校验只认 spec 非 None 的预设 |
+| 新增 EQ 预设 / 程序音效选项 | `presets.py:EQ_PRESETS` 加 `(名称, 10 段 dB 表, 说明)`；`EQ_PRESET_MAP` 与 `EFFECT_CHOICES` 自动派生；`config._norm_effect_map()` 校验只认 spec 非 None 的预设。用户自定义预设（v1.14.15）存 `config.json` 的 `eq_custom_presets`（名称 → 10 段 dB），由 `config._norm_custom_presets()` 清洗（≤12 字、不与 `RESERVED_EQ_PRESET_NAMES` 重名），Qt `EqPage` 的「我的预设」卡管理；程序音效仍只认内置预设 |
 | 新增静音名单默认程序 / 中文备注 | `config.py:DEFAULTS["mute_games"]` 与 `["mute_note_map"]`；`Config.load()` 会把默认备注铺底、磁盘已有键（含显式空串）覆盖 |
 | 新增单程序增强默认项 | `config.py:DEFAULTS["program_boost_map"]`（100..150 小写进程名）与 `["program_effect_map"]` |
 | 新增配置项 | `config.py:DEFAULTS` + 必要时 `_norm_*` 归一化；**不要**写进 `_OBSOLETE_KEYS`；需要随会话隔离则走 `scoped_artifact_path()` |

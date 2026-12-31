@@ -1372,6 +1372,27 @@ class SegmentedControl(QFrame):
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.restyle()
 
+    def set_items(self, items, current: str = "") -> None:
+        """整体替换选项（如「我的预设」增删后重建）；不触发 changed 信号。"""
+        lay = self.layout()
+        for b in self.buttons:
+            lay.removeWidget(b)
+            b.setParent(None)
+            b.deleteLater()
+        self.buttons = []
+        self.keys = []
+        for key, text in items:
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setChecked(bool(current) and key == current)
+            b.setProperty("segKey", key)
+            b.clicked.connect(lambda _=False, k=key: self._pick(k))
+            lay.addWidget(b)
+            self.buttons.append(b)
+            self.keys.append(key)
+        self.restyle()
+
     def _pick(self, key: str) -> None:
         for k, b in zip(self.keys, self.buttons, strict=True):
             b.setChecked(k == key)

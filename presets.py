@@ -10,7 +10,7 @@ Tk 界面（gui.py）与 Qt 界面（ui_qt/）都从这里取。放在独立模�
 """
 
 APP_TITLE = "音频均衡器"
-VERSION = "1.14.14"
+VERSION = "1.14.15"
 
 # 音量均衡预设：一次把「目标 + 范围 + 上限 + 跟随快慢」整套设好。
 # 顺序即界面顺序；None = 自定义（不写入任何值，只记录「当前是手动模式」）。
@@ -68,6 +68,9 @@ EQ_PRESETS = [
 
 # 预设名 → 增益表（不含「自定义」）；音效绑定的值必须是这里的名字。
 EQ_PRESET_MAP = {n: s for n, s, _d in EQ_PRESETS if s is not None}
+
+# 保留名：内置档位与「自定义」不能被用户保存的自定义预设占用，避免同名歧义。
+RESERVED_EQ_PRESET_NAMES = frozenset({"自定义", "custom", *EQ_PRESET_MAP.keys()})
 
 # 推子下方的频段标签（与 dsp.EQ_BANDS 一一对应）
 EQ_BAND_LABELS = ("31.5", "63", "125", "250", "500",
