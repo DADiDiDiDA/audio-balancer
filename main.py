@@ -899,6 +899,49 @@ _WD_STUCK_SEC = 8.0              # 超过这么久算卡死
 _WD_STUCK_REPEAT = 60.0          # 卡死期间日志节流：每 60 秒才补一条进度
 
 
+def _tray_hwnd() -> int:
+    """当前任务栏（Shell_TrayWnd）窗口句柄；explorer 未运行时为 0。"""
+    try:
+        import ctypes
+        return int(ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None))
+    except Exception:
+        return 0
+
+
+class TrayShellGuard:
+    """托盘自愈守卫：任务栏重建（explorer 重启）后重新注册托盘图标。
+
+    pystray 虽监听 TaskbarCreated，但广播到达瞬间新任务栏可能尚未就绪，
+    Shell_NotifyIcon 重注册会静默失败且 pystray 不重试 —— 2026-12-31 实测
+    explorer 重建后托盘图标丢失、且日志无任何报错。守卫定期比对
+    Shell_TrayWnd 句柄，发现变化就强制 visible False→True 重挂图标；
+    若 pystray 已自愈成功，这里的重注册是幂等无害操作。
+    """
+
+    def __init__(self, icon):
+        self.icon = icon
+        self.last_hwnd = None
+
+    def tick(self) -> None:
+        if self.icon is None:
+            return
+        hwnd = _tray_hwnd()
+        if not hwnd:
+            return                      # explorer 暂时不在：保持基线等它回来
+        first = self.last_hwnd is None
+        changed = (not first) and hwnd != self.last_hwnd
+        self.last_hwnd = hwnd
+        if not changed:
+            return
+        try:
+            if self.icon.visible:
+                self.icon.visible = False
+                self.icon.visible = True
+                log("托盘守卫：检测到任务栏重建（explorer 重启），托盘图标已重新注册")
+        except Exception:
+            log("托盘守卫：托盘重新注册失败：\n" + traceback.format_exc())
+
+
 def watchdog_tick(guard, stuck_logged, last_stuck_log, last_heartbeat, now):
     """看门狗单拍判定（纯函数，便于单测）。
 
@@ -1014,6 +1057,7 @@ def main():
     icon = build_tray(config, stop)
     if icon is not None:
         threading.Thread(target=icon.run, daemon=True).start()
+    tray_guard = TrayShellGuard(icon)
     threading.Thread(target=watch_show_event, args=(stop,), daemon=True).start()
     ctl = threading.Thread(target=control_loop,
                            args=(config, engine, muter, guard, stop, icon), daemon=True)
@@ -1047,12 +1091,20 @@ def main():
         except Exception:
             pass
         last_cleanup = time.time()
+        last_tray_check = 0.0
         while not stop.is_set():
             set_phase("idle")
             if time.time() - last_cleanup > 86400:
                 last_cleanup = time.time()
                 try:
                     cleanup_runtime()
+                except Exception:
+                    pass
+            # 托盘自愈：每 10 秒比对一次任务栏句柄（explorer 重建后重挂图标）
+            if time.time() - last_tray_check >= 10:
+                last_tray_check = time.time()
+                try:
+                    tray_guard.tick()
                 except Exception:
                     pass
             stop.wait(0.5)
