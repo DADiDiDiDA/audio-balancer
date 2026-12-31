@@ -503,7 +503,7 @@ def preview_transfer(cfg, obj):
 # ---- 定时情景（v1.14.17）：到点自动切换 EQ 预设 ----
 
 def norm_hhmm(value):
-    """把 "23:00" / "9:05" / "0700" 规整成 "HH:MM"；不合法返回 ""。"""
+    """把 "23:00" / "9:05" / 全角冒号「9：05」规整成 "HH:MM"；不合法返回 ""。"""
     if not isinstance(value, str):
         return ""
     s = value.strip().replace("：", ":")
