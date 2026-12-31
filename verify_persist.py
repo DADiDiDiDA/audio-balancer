@@ -92,7 +92,9 @@ class FakeSession:
 
 
 class FakeCfg:
-    def __init__(self, d, path=""): self.d = d; self.path = path
+    def __init__(self, d, path=""):
+        self.d = d
+        self.path = path
     def snapshot(self): return dict(self.d)
     def get(self, k, default=None): return self.d.get(k, default)
 
