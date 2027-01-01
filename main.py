@@ -501,14 +501,18 @@ def build_tray(config, stop):
                 continue
             items.append(MenuItem(
                 "EQ：%s" % n,
-                lambda icon, it, _n=n: _set_eq_preset(_n),
+                # pystray 只接受 0/1/2 参的 action（co_argcount 含带默认值的
+                # 形参）：v1.14.18 这里写成 (icon, it, _n=n) 三参，构造菜单时
+                # 抛 ValueError，托盘线程静默死亡、图标再也注册不上。
+                # 用 *a 兜住 pystray 传参差异，_n 走关键字默认值。
+                lambda *a, _n=n: _set_eq_preset(_n),
                 checked=checked_for(n)))
         customs = config.get("eq_custom_presets")
         if isinstance(customs, dict):
             for n in customs:
                 items.append(MenuItem(
                     "EQ：%s" % str(n),
-                    lambda icon, it, _n=str(n): _set_eq_preset(_n),
+                    lambda *a, _n=str(n): _set_eq_preset(_n),
                     checked=checked_for(str(n))))
         items.append(Menu.SEPARATOR)
         items.append(MenuItem(
@@ -983,6 +987,22 @@ def watchdog_tick(guard, stuck_logged, last_stuck_log, last_heartbeat, now):
 
 def main():
     theme.set_dpi_aware()
+
+    # 后台线程兜底（v1.14.21）：windowed exe 里 daemon 线程的未捕获异常默认
+    # 静默丢失（stderr 不可见），托盘线程曾因此无声死亡。任何后台线程抛出
+    # 未捕获异常都写进运行日志与 crash.log。
+    def _thread_excepthook(args):
+        if args.exc_type is SystemExit:
+            return
+        try:
+            log("后台线程异常（%s）：\n%s"
+                % (getattr(args.thread, "name", "?") or "?",
+                   "".join(traceback.format_exception(
+                       args.exc_type, args.exc_value, args.exc_traceback))))
+        except Exception:
+            pass
+    threading.excepthook = _thread_excepthook
+
     if "--ui" in sys.argv:
         from ui_main import run_ui
         run_ui()
