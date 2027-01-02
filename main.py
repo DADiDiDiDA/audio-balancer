@@ -1160,6 +1160,19 @@ def main():
     engine.start()
     set_phase("idle")
 
+    # v1.14.23：启动后延迟检测 crash.log 近期是否新增异常，有才弹托盘气泡
+    # （后台线程延迟 3 秒，等托盘图标就绪；常驻崩溃只写日志等于没人发现）
+    if icon is not None:
+        def _startup_crash_hint():
+            time.sleep(3.0)
+            try:
+                hint = diag.crash_recent()
+                if hint:
+                    icon.notify(hint, "音频均衡器 · 检测到异常记录")
+            except Exception:
+                pass
+        threading.Thread(target=_startup_crash_hint, daemon=True).start()
+
     # 双击 exe 默认把界面带出来；开机自启（--minimized）只跑核心
     if "--minimized" not in sys.argv and not config.get("start_minimized", False):
         spawn_ui(local_scope)

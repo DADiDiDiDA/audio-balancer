@@ -351,6 +351,36 @@ def open_log_dir() -> bool:
         return False
 
 
+def crash_recent(max_age_sec: float = 86400.0) -> str:
+    """最近一段时间 crash.log 有新异常则返回提示摘要，否则返回空串（v1.14.23）。
+
+    只读不写；供启动后延迟几秒做托盘提示——常驻程序崩溃只写日志等于没人
+    发现。摘要带最后一条记录的标题行（===== 时间戳 =====）与文件位置。"""
+    try:
+        path = os.path.join(log_dir(), "crash.log")
+        st = os.stat(path)
+        if time.time() - st.st_mtime > max_age_sec or st.st_size <= 0:
+            return ""
+        tail = ""
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(max(0, st.st_size - 2048))
+            tail = f.read()
+        last = ""
+        for ln in reversed(tail.splitlines()):
+            ln = ln.strip()
+            if ln:
+                last = ln
+                break
+        if len(last) > 200:
+            last = last[:200] + "…"
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+        return "最后记录 %s：%s（详见 %s）" % (when, last or "未知异常", path)
+    except OSError:
+        return ""
+    except Exception:
+        return ""
+
+
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     out = args[0] if args else None
