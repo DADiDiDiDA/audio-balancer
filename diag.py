@@ -15,7 +15,9 @@ import json
 import os
 import platform
 import re
+import subprocess
 import sys
+import threading
 import time
 import traceback
 import zipfile
@@ -43,6 +45,120 @@ def app_version() -> str:
 def log_dir() -> str:
     from config import config_dir
     return config_dir()
+
+
+# ==================== 管理员运行（v1.14.22） ====================
+
+ENTRY_SCRIPT = "main.py"      # 源码方式提权重启时的入口脚本（与 diag.py 同目录）
+
+
+def is_admin() -> bool:
+    """当前进程是否管理员（非 Windows 视为满足，不做提权）。"""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def elevation_command(extra_args=None) -> tuple:
+    """以管理员身份重启本程序所需的 (exe, 参数行)。打包版：exe + 原参数；
+    源码版：当前 Python 解释器 + 入口脚本 + 原参数。"""
+    args = [str(a) for a in (sys.argv[1:] if extra_args is None else extra_args)]
+    if getattr(sys, "frozen", False):
+        return os.path.abspath(sys.executable), subprocess.list2cmdline(args)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), ENTRY_SCRIPT)
+    return os.path.abspath(sys.executable), subprocess.list2cmdline([script] + args)
+
+
+def relaunch_as_admin(extra_args=None) -> tuple:
+    """ShellExecuteW("runas") 以管理员身份重新启动本程序：返回 (ok, 说明)。"""
+    if os.name != "nt":
+        return True, ""
+    exe, params = elevation_command(extra_args)
+    try:
+        import ctypes
+        shell32 = ctypes.windll.shell32
+        try:
+            shell32.ShellExecuteW.restype = ctypes.c_void_p
+            shell32.ShellExecuteW.argtypes = [
+                ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+        except Exception:
+            pass
+        rc = shell32.ShellExecuteW(None, "runas", exe, params, os.getcwd(), 1)
+        val = int(rc or 0)
+        if val > 32:
+            return True, ""
+        if val == 5:
+            return False, "用户取消了 UAC 提权（ShellExecuteW 返回 5）"
+        return False, "ShellExecuteW 返回 %d（启动失败）" % val
+    except Exception as e:
+        return False, str(e)
+
+
+def write_crash_text(label: str, text: str, component: str = "") -> None:
+    """写一条异常到 crash.log（1MB 轮转；label 写进标题）。"""
+    try:
+        path = os.path.join(log_dir(), "crash.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            if os.path.getsize(path) > CRASH_MAX_BYTES:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        tag = (" · " + component) if component else ""
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n===== %s · v%s%s · %s =====\n%s" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), app_version(), tag, label,
+                redact(text)))
+    except Exception:
+        pass
+
+
+def install_thread_hooks(component: str = "") -> None:
+    """后台线程未捕获异常与 unraisable 异常也写入 crash.log（幂等，链住已有钩子）。"""
+    if getattr(sys, "_diag_thread_hooks", False):
+        return
+    sys._diag_thread_hooks = True
+    prev_thread = threading.excepthook
+
+    def _thread_hook(args):
+        if getattr(args, "exc_type", None) is not SystemExit:
+            try:
+                name = getattr(getattr(args, "thread", None), "name", "?") or "?"
+                write_crash_text(
+                    "后台线程 %s 未捕获异常" % name,
+                    "".join(traceback.format_exception(
+                        args.exc_type, args.exc_value, args.exc_traceback)), component)
+            except Exception:
+                pass
+        try:
+            if prev_thread:
+                prev_thread(args)
+        except Exception:
+            pass
+
+    threading.excepthook = _thread_hook
+    prev_un = sys.unraisablehook
+
+    def _unraisable(u):
+        try:
+            write_crash_text(
+                "unraisable 异常（对象 %r）" % (getattr(u, "object", None),),
+                "".join(traceback.format_exception(
+                    u.exc_type, u.exc_value, u.exc_traceback)), component)
+        except Exception:
+            pass
+        try:
+            if prev_un:
+                prev_un(u)
+        except Exception:
+            pass
+
+    sys.unraisablehook = _unraisable
 
 
 def _log_candidates():

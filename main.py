@@ -985,7 +985,63 @@ def watchdog_tick(guard, stuck_logged, last_stuck_log, last_heartbeat, now):
     return stuck_logged, last_stuck_log, last_heartbeat, logs
 
 
+ELEVATE_RETRY_ARG = "--elevated-retry"   # v1.14.22：提权重启后带回的防循环标记（不对外公开）
+
+
+def _show_error_box(text: str, title: str = "") -> None:
+    """无主窗口时的系统错误弹框（测试可替换为 no-op）。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(0, str(text), title or "音频均衡器", 0x10)
+    except Exception:
+        pass
+
+
+def _ensure_admin():
+    """v1.14.22：程序必须管理员运行——未提权时自动请求以管理员身份重启自己。
+
+    打包版由 exe 清单（spec 的 uac_admin=True）强制 UAC 提权，这里直接返回 None；
+    源码方式用 ShellExecuteW("runas") 拉起管理员实例并让当前进程退出（返回 0）；
+    用户拒绝 UAC 或提权失败返回 5。返回 None 表示已是管理员、继续启动。"""
+    if os.name != "nt":
+        return None
+    argv = list(sys.argv[1:])
+    if ELEVATE_RETRY_ARG in argv:
+        sys.argv = [sys.argv[0]] + [a for a in argv if a != ELEVATE_RETRY_ARG]
+    try:
+        if diag.is_admin():
+            return None
+    except Exception:
+        return None
+    if ELEVATE_RETRY_ARG in argv:
+        msg = ("本程序必须以管理员身份运行，但当前仍未取得管理员权限（UAC 被拒绝，"
+               "或当前账户不是管理员）。请右键程序选择「以管理员身份运行」。")
+        try:
+            log(msg)
+        except Exception:
+            pass
+        _show_error_box(msg)
+        return 5
+    try:
+        ok, err = diag.relaunch_as_admin(argv + [ELEVATE_RETRY_ARG])
+    except Exception as e:
+        ok, err = False, str(e)
+    if ok:
+        return 0
+    msg = ("本程序必须以管理员身份运行，自动请求管理员权限失败：%s。"
+           "请右键程序选择「以管理员身份运行」。" % (err or "未知原因"))
+    try:
+        log(msg)
+    except Exception:
+        pass
+    _show_error_box(msg)
+    return 5
+
+
 def main():
+    # v1.14.22：必须管理员运行——未提权自动以管理员身份重启，当前进程退出
+    admin_rc = _ensure_admin()
+    if admin_rc is not None:
+        sys.exit(admin_rc)
     theme.set_dpi_aware()
 
     # 后台线程兜底（v1.14.21）：windowed exe 里 daemon 线程的未捕获异常默认
@@ -1002,6 +1058,11 @@ def main():
         except Exception:
             pass
     threading.excepthook = _thread_excepthook
+    # v1.14.22：后台线程未捕获异常 / unraisable 同时写入 crash.log（链住上面的日志钩子）
+    try:
+        diag.install_thread_hooks("core")
+    except Exception:
+        pass
 
     if "--ui" in sys.argv:
         from ui_main import run_ui
@@ -1171,6 +1232,17 @@ if __name__ == "__main__":
     diag.install_crash_hook("core")
     try:
         main()
-    except Exception:
-        log("核心启动失败：\n" + traceback.format_exc())
+    except Exception as e:
+        try:
+            log("核心启动失败：\n" + traceback.format_exc())
+        except Exception:
+            pass
+        try:
+            diag.write_crash_text("核心启动失败", traceback.format_exc(), "core")
+        except Exception:
+            pass
+        try:
+            _show_error_box("音频均衡器启动或运行失败：%s\n\n详细信息见配置目录日志" % e)
+        except Exception:
+            pass
         sys.exit(1)

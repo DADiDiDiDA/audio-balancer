@@ -89,6 +89,9 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version=_version_info,
+    # v1.14.22：程序必须管理员运行——exe 清单要求提权（启动即弹 UAC），
+    # 音频引擎 / 设备会话 / 进程守护等操作全部以管理员身份执行
+    uac_admin=True,
     icon=['icon.ico'],
     contents_directory='_internal',
 )
